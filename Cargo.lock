@@ -834,7 +834,7 @@ dependencies = [
 
 [[package]]
 name = "reverse-agent"
-version = "0.2.2"
+version = "0.2.4"
 dependencies = [
  "bytes",
  "futures-util",
@@ -858,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "reverse-core"
-version = "0.2.2"
+version = "0.2.4"
 dependencies = [
  "bytes",
  "futures-util",
@@ -878,7 +878,7 @@ dependencies = [
 
 [[package]]
 name = "reverse-relay"
-version = "0.2.2"
+version = "0.2.4"
 dependencies = [
  "base64 0.22.1",
  "bytes",
