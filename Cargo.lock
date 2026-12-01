@@ -837,6 +837,7 @@ name = "reverse-agent"
 version = "0.2.2"
 dependencies = [
  "bytes",
+ "futures-util",
  "getrandom 0.3.4",
  "http",
  "http-body-util",

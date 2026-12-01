@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::status::AgentStatus;
-use crate::wire::{HardwareInfo, ModelTag};
+use crate::wire::{AuthorSafetyClaim, HardwareInfo, ModelTag};
 
 /// Most parallel requests an owner may allow on one model.
 pub const MAX_SLOTS_LIMIT: u32 = 100_000;
@@ -138,11 +138,15 @@ pub struct InventoryAnswer {
 
 /// A model one node serves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct InventoryModel {
     /// `{account}/{model}`.
     pub name: String,
     /// Capability tags.
     pub tags: Vec<ModelTag>,
+    /// What the model author claims about its safety alignment, if the hub says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_safety_claim: Option<AuthorSafetyClaim>,
 }
 
 /// One connected node. A node that is absent from a snapshot is offline.
@@ -228,6 +232,28 @@ mod tests {
         );
         assert!(pricing.cache_write_usd_per_mtok.is_none());
         assert_eq!(answer.settings[1].settings, ModelSettings::default());
+    }
+
+    #[test]
+    fn an_inventory_model_carries_the_authors_safety_claim_when_the_hub_reported_it() {
+        let model = InventoryModel {
+            name: "u-ada/Qwen/Qwen3".to_owned(),
+            tags: vec![ModelTag::Text],
+            author_safety_claim: Some(AuthorSafetyClaim::UncensoredAndAbliterated),
+        };
+        let json = serde_json::to_value(&model).unwrap();
+        assert_eq!(json["name"], "u-ada/Qwen/Qwen3");
+        assert_eq!(json["authorSafetyClaim"], "uncensored-and-abliterated");
+        let plain = InventoryModel {
+            author_safety_claim: None,
+            ..model
+        };
+        assert!(
+            serde_json::to_value(&plain)
+                .unwrap()
+                .get("authorSafetyClaim")
+                .is_none()
+        );
     }
 
     #[test]

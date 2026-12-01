@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use http::{StatusCode, header};
 use reqwest::{Client, redirect};
@@ -26,6 +26,8 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const FINAL_PUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ANSWER_BYTES: usize = 1024 * 1024;
 const MAX_SETTINGS: usize = 4096;
+/// At most one event-driven push per second; the receiver never needs a faster stream.
+const MIN_PUSH_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The signed channel to the receiver.
 pub struct Inventory {
@@ -137,8 +139,8 @@ fn unix_millis() -> Result<u64, InventoryError> {
     .unwrap_or(u64::MAX))
 }
 
-/// Pushes every `every` until shutdown, then once more with no node so the receiver sees the
-/// relay go.
+/// Pushes on every change, with a heartbeat every `every`, until shutdown; then once more with
+/// no node so the receiver sees the relay go.
 pub async fn run(
     inventory: Inventory,
     registry: Arc<Registry>,
@@ -147,11 +149,23 @@ pub async fn run(
 ) {
     let mut ticker = interval(every);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let throttle = MIN_PUSH_INTERVAL.min(every);
+    let mut last_push: Option<Instant> = None;
     let mut last = 0_u64;
     loop {
         tokio::select! {
             _ = ticker.tick() => {}
+            () = registry.inventory_changed() => {}
             () = triggered(&mut shutdown) => break,
+        }
+        if let Some(at) = last_push {
+            let elapsed = at.elapsed();
+            if elapsed < throttle {
+                tokio::select! {
+                    () = tokio::time::sleep(throttle - elapsed) => {}
+                    () = triggered(&mut shutdown) => break,
+                }
+            }
         }
         // The receiver refuses an older snapshot, so the stamp never goes backwards.
         let stamp = match unix_millis() {
@@ -171,6 +185,7 @@ pub async fn run(
             }
             Err(error) => tracing::warn!(%error, "inventory.push_failed"),
         }
+        last_push = Some(Instant::now());
     }
     let goodbye = inventory.push(Vec::new(), last.max(unix_millis().unwrap_or(0)) + 1);
     match tokio::time::timeout(FINAL_PUSH_TIMEOUT, goodbye).await {

@@ -271,7 +271,7 @@ Plain-text transport to a non-loopback relay is refused unless
 | `RELAY_LITELLM_API_KEY` | no* | Dedicated management key (recommended). |
 | `RELAY_LITELLM_MASTER_KEY` | no* | Fallback management key; logs `relay.litellm_master_key_fallback`. |
 | `RELAY_LITELLM_PROVIDER` | no | Provider prefix of deployments. Default `hosted_vllm`. |
-| `RELAY_MODELS_POLL_SECS` | no | Agent model-list poll interval. Default 5. |
+| `RELAY_MODELS_POLL_SECS` | no | Fallback model-list poll interval for agents without the event stream. Default 5. |
 | `RELAY_DEREGISTER_GRACE_SECS` | no | How long a vanished model stays registered. Default 30. |
 | `RELAY_RECONCILE_INTERVAL_SECS` | no | Desired-vs-actual reconcile period. Default 2. |
 | `RELAY_RESYNC_INTERVAL_SECS` | no | Full LiteLLM resync period. Default 60. |
@@ -308,17 +308,20 @@ tagged `model_info.managed_by = "reverse-relay"`.
 ## Owner settings: price and parallel requests
 
 The relay keeps no durable state, so the owner's decisions live with the application
-that owns them (raiversed). With `RELAY_INVENTORY_URL` set, the relay polls each agent's
-`/_agent/status` and every `RELAY_INVENTORY_INTERVAL_SECS` pushes one signed snapshot of
-everything connected; the answer carries the settings of the models in it.
+that owns them (raiversed). With `RELAY_INVENTORY_URL` set, the relay consumes each
+agent's `/_agent/events` stream (falling back to `/_agent/status` polling on older
+agents) and pushes one signed snapshot of everything connected as soon as it changes,
+with a heartbeat every `RELAY_INVENTORY_INTERVAL_SECS`; the answer carries the settings
+of the models in it.
 
 - **Push.** `POST` of `{ relayId, generatedAt, nodes[] }` (`generatedAt` is Unix
   milliseconds and never goes backwards). Each node has `nodeId` (the agent instance id),
   `ownerSub`, `ownerName` (`u-<username>`), `hardware`, `status` and `models[]`
-  (`{ name, tags }`). A node absent from a snapshot is offline; on shutdown the relay
-  pushes one last snapshot with no node. No IP address or hostname is sent. The header
-  `x-relay-signature: t=<unix seconds>,v1=<hex>` is the HMAC-SHA256 of `<t>.<body>`
-  with the shared secret; the receiver checks it in constant time and refuses an old `t`.
+  (`{ name, tags, authorSafetyClaim? }`). A node absent from a snapshot is offline; on
+  shutdown the relay pushes one last snapshot with no node. No IP address or hostname is
+  sent. The header `x-relay-signature: t=<unix seconds>,v1=<hex>` is the HMAC-SHA256 of
+  `<t>.<body>` with the shared secret; the receiver checks it in constant time and refuses
+  an old `t`.
 - **Answer.** `200` with `{ "settings": [{ "model": "u-<user>/<model>", "maxSlots": 4,
   "pricing": { "inputUsdPerMtok": "0.30", "outputUsdPerMtok": "1.20",
   "cacheReadUsdPerMtok": null, "cacheWriteUsdPerMtok": null } }] }`. Prices are plain
@@ -429,6 +432,10 @@ downstream consumers (LiteLLM, dashboards, SDKs) use to classify it.
   agent's own speed test. A figure the agent cannot read is `-1`, never `0`.
   This status is not written to `model_info`: it changes every few seconds and
   would make the relay replace the deployment continuously.
+  Relays also open `/_agent/events` and consume a newline-delimited JSON stream of
+  model snapshots and status samples, so a model change reaches LiteLLM without
+  waiting for the next poll; a relay that gets `404` falls back to polling
+  `/_agent/models` and `/_agent/status`.
   - **Engine metrics.** The engine family is recognised from its Prometheus
     metrics (`sglang:`, `vllm:`, `llamacpp:`). Start the engine with its metrics
     option (`--enable-metrics` for SGLang, `--metrics` for llama.cpp) or the

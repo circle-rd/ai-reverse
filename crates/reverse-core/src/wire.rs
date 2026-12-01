@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::host_identity::{HostId, HostName};
+use crate::status::AgentStatus;
 
 /// Protocol token of the HTTP/1.1 upgrade; after it the relay is the HTTP/2 client.
 pub const TUNNEL_PROTOCOL: &str = "reverse-h2/1";
@@ -21,6 +22,9 @@ pub const AGENT_INFO_PATH: &str = "/_agent/info";
 
 /// Path the relay polls through the tunnel to learn how loaded the agent and its host are.
 pub const AGENT_STATUS_PATH: &str = "/_agent/status";
+
+/// Path the relay opens through the tunnel to receive model and status changes as a stream.
+pub const AGENT_EVENTS_PATH: &str = "/_agent/events";
 
 /// Authority used for requests sent through the tunnel; the connection already picks the peer.
 pub const TUNNEL_AUTHORITY: &str = "reverse-agent";
@@ -223,6 +227,16 @@ impl ModelsSnapshot {
     }
 }
 
+/// One line of the `application/x-ndjson` stream served at [`AGENT_EVENTS_PATH`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "lowercase")]
+pub enum AgentEvent {
+    /// The whole model snapshot; sent on connection and on every revision change.
+    Models(ModelsSnapshot),
+    /// One live status sample.
+    Status(AgentStatus),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,5 +361,24 @@ mod tests {
         let info: AgentInfo = serde_json::from_str(json).unwrap();
         assert_eq!(info.hardware.kind, HardwareKind::DgxSpark);
         assert_eq!(serde_json::to_string(&info).unwrap(), json);
+    }
+
+    #[test]
+    fn agent_events_are_tagged_lines_of_the_existing_wire_models() {
+        let models = AgentEvent::Models(ModelsSnapshot::initial());
+        assert_eq!(
+            serde_json::to_string(&models).unwrap(),
+            r#"{"kind":"models","value":{"revision":0,"engineAvailable":false,"models":[]}}"#
+        );
+        let status = AgentEvent::Status(AgentStatus::initial());
+        let line = serde_json::to_string(&status).unwrap();
+        assert!(line.starts_with(r#"{"kind":"status","value":{"agentUptimeSecs":"#));
+        for event in [models, status] {
+            assert_eq!(
+                serde_json::from_str::<AgentEvent>(&serde_json::to_string(&event).unwrap())
+                    .unwrap(),
+                event
+            );
+        }
     }
 }
