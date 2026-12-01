@@ -2,17 +2,18 @@
 
 pub mod auth;
 pub mod benchmark;
-pub mod capabilities;
 pub mod catalog;
 pub mod config;
 pub mod credential;
 pub mod discovery;
 pub mod engine;
 pub mod error;
+pub mod events;
 pub mod gpu;
 pub mod hardware;
 pub mod host;
 pub mod proxy;
+pub mod servers;
 pub mod status;
 #[cfg(test)]
 mod test_support;
@@ -54,6 +55,7 @@ pub async fn run(config: Config, shutdown: watch::Receiver<bool>) {
         inflight: inflight.clone(),
         max_request_bytes: config.max_request_bytes,
         idle_timeout: config.idle_timeout,
+        shutdown: shutdown.clone(),
     });
 
     let sampler = tokio::spawn(status::run(

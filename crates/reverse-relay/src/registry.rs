@@ -172,6 +172,7 @@ struct Inner {
 pub struct Registry {
     inner: Mutex<Inner>,
     changed: Notify,
+    inventory_changed: Notify,
 }
 
 /// Who a tunnel belongs to, as the verified token and the agent say.
@@ -203,13 +204,16 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut inner = self.registry.lock();
-        if let Some(tunnels) = inner.tunnels.get_mut(&self.client) {
-            tunnels.retain(|t| !(t.node_id == self.node_id && t.generation == self.generation));
-            if tunnels.is_empty() {
-                inner.tunnels.remove(&self.client);
+        {
+            let mut inner = self.registry.lock();
+            if let Some(tunnels) = inner.tunnels.get_mut(&self.client) {
+                tunnels.retain(|t| !(t.node_id == self.node_id && t.generation == self.generation));
+                if tunnels.is_empty() {
+                    inner.tunnels.remove(&self.client);
+                }
             }
         }
+        self.registry.inventory_changed.notify_one();
     }
 }
 
@@ -275,6 +279,7 @@ impl Registry {
             tracing::info!(client_id = %client, node_id = %node_id, "tunnel.replaced");
             old.replaced.notify_one();
         }
+        self.inventory_changed.notify_one();
         Lease {
             registry: self.clone(),
             client,
@@ -380,6 +385,7 @@ impl Registry {
     /// Records the hardware a connected node reported about its host.
     pub fn record_hardware(&self, client: &ClientId, node_id: &str, mut hardware: HardwareInfo) {
         let mut inner = self.lock();
+        let mut changed = false;
         if let Some(tunnel) = inner
             .tunnels
             .get_mut(client)
@@ -389,19 +395,30 @@ impl Registry {
                 .host_id
                 .as_ref()
                 .map(|id| id.for_owner(&tunnel.owner_sub));
+            changed = tunnel.hardware.as_ref() != Some(&hardware);
             tunnel.hardware = Some(hardware);
+        }
+        drop(inner);
+        if changed {
+            self.inventory_changed.notify_one();
         }
     }
 
     /// Records the live status a connected node reported; `None` when it cannot report one.
     pub fn record_status(&self, client: &ClientId, node_id: &str, status: Option<AgentStatus>) {
         let mut inner = self.lock();
+        let mut changed = false;
         if let Some(tunnel) = inner
             .tunnels
             .get_mut(client)
             .and_then(|all| all.iter_mut().find(|t| t.node_id == node_id))
         {
+            changed = tunnel.status != status;
             tunnel.status = status;
+        }
+        drop(inner);
+        if changed {
+            self.inventory_changed.notify_one();
         }
     }
 
@@ -440,6 +457,8 @@ impl Registry {
                         .map(|(model, metadata)| InventoryModel {
                             name: format!("{client}/{model}"),
                             tags: metadata.tags.clone(),
+                            author_safety_claim: metadata.author_safety_claim,
+                            context_length: metadata.context_length,
                         })
                         .collect(),
                 })
@@ -447,6 +466,31 @@ impl Registry {
             .collect();
         nodes.sort_by(|a, b| (&a.owner_name, &a.node_id).cmp(&(&b.owner_name, &b.node_id)));
         nodes
+    }
+
+    /// Refreshes the sightings of a connected node's models without changing them.
+    ///
+    /// The event stream only sends models on change, so the status heartbeat keeps them from
+    /// expiring in the model book while the node stays connected.
+    pub fn refresh_models(&self, client: &ClientId, node_id: &str) {
+        let models: Vec<(ModelName, ModelMetadata)> = {
+            let inner = self.lock();
+            inner
+                .tunnels
+                .get(client)
+                .and_then(|all| all.iter().find(|t| t.node_id == node_id))
+                .map(|tunnel| {
+                    tunnel
+                        .models
+                        .iter()
+                        .map(|(model, metadata)| (model.clone(), metadata.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        if !models.is_empty() {
+            self.observe(client, node_id, &models);
+        }
     }
 
     /// Records the models a connected node serves right now.
@@ -458,7 +502,9 @@ impl Registry {
         let Some(tunnel) = tunnels.iter_mut().find(|t| t.node_id == node_id) else {
             return;
         };
-        tunnel.models = models.iter().cloned().collect();
+        let announced: BTreeMap<ModelName, ModelMetadata> = models.iter().cloned().collect();
+        let inventory_changed = tunnel.models != announced;
+        tunnel.models = announced;
         let advertised: Vec<(ModelName, Advertised)> = models
             .iter()
             .map(|(model, metadata)| {
@@ -484,6 +530,9 @@ impl Registry {
         if changed {
             self.changed.notify_one();
         }
+        if inventory_changed {
+            self.inventory_changed.notify_one();
+        }
     }
 
     /// The pairs that must be registered in LiteLLM now, with their advertised data and the
@@ -501,6 +550,11 @@ impl Registry {
     /// Resolves when a new model appeared.
     pub async fn changed(&self) {
         self.changed.notified().await;
+    }
+
+    /// Resolves when the published inventory may have changed.
+    pub async fn inventory_changed(&self) {
+        self.inventory_changed.notified().await;
     }
 }
 

@@ -83,6 +83,7 @@ pub fn plan(wanted: &BTreeMap<(ClientId, ModelName), Advertised>, actual: &[Mana
                         && row.hub_owner.as_deref() == metadata.hub_owner.as_deref()
                         && row.hub_avatar_url.as_deref() == metadata.hub_avatar_url.as_deref()
                         && row.author_safety_claim == metadata.author_safety_claim
+                        && row.max_input_tokens == metadata.context_length
                         && row.created_by.as_deref() == Some(client.as_str())
                         && row.mode.as_deref() == publish.mode
                         && row.supports == publish.supports
@@ -304,6 +305,7 @@ mod tests {
             hub_owner: None,
             hub_avatar_url: None,
             author_safety_claim: None,
+            max_input_tokens: None,
             mode: publish.mode.map(str::to_owned),
             supports: publish.supports,
             hardware: Vec::new(),
@@ -370,6 +372,7 @@ mod tests {
             hub_owner: Some("Org".to_owned()),
             hub_avatar_url: Some("https://cdn-avatars.huggingface.co/avatar.png".to_owned()),
             author_safety_claim: Some(AuthorSafetyClaim::Abliterated),
+            context_length: Some(131_072),
         };
         let wanted = BTreeMap::from([(
             (client.clone(), model.clone()),
@@ -383,6 +386,7 @@ mod tests {
         actual.hub_owner = metadata.hub_owner.clone();
         actual.hub_avatar_url = metadata.hub_avatar_url.clone();
         actual.author_safety_claim = metadata.author_safety_claim;
+        actual.max_input_tokens = metadata.context_length;
         assert_eq!(plan(&wanted, &[actual.clone()]), Plan::default());
 
         actual.author_safety_claim = None;

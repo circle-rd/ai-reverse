@@ -14,7 +14,8 @@ use reverse_core::forward::{
 };
 use reverse_core::status::AgentStatus;
 use reverse_core::wire::{
-    AGENT_INFO_PATH, AGENT_MODELS_PATH, AGENT_STATUS_PATH, AgentInfo, ModelsSnapshot,
+    AGENT_EVENTS_PATH, AGENT_INFO_PATH, AGENT_MODELS_PATH, AGENT_STATUS_PATH, AgentInfo,
+    ModelsSnapshot,
 };
 use tokio::sync::watch;
 
@@ -38,6 +39,8 @@ pub struct AgentState {
     pub max_request_bytes: usize,
     /// Body stall limit in both directions.
     pub idle_timeout: Duration,
+    /// Ends the event stream at shutdown.
+    pub shutdown: watch::Receiver<bool>,
 }
 
 /// Routes one request received through the tunnel; failures become responses, never errors.
@@ -56,6 +59,9 @@ pub async fn handle(
     }
     if method == Method::GET && path == AGENT_STATUS_PATH {
         return Ok(json_response(&state.status.borrow().clone()));
+    }
+    if method == Method::GET && path == AGENT_EVENTS_PATH {
+        return Ok(events_response(&state));
     }
     if !is_allowed_route(&method, &path) {
         return Ok(error_response(
@@ -113,6 +119,25 @@ fn json_response<T: serde::Serialize>(value: &T) -> Response<ProxyBody> {
             )
         }
     }
+}
+
+/// Streams model and status changes as newline-delimited JSON.
+fn events_response(state: &AgentState) -> Response<ProxyBody> {
+    let body = crate::events::body(
+        state.models.clone(),
+        state.status.clone(),
+        state.shutdown.clone(),
+    );
+    let mut response = Response::new(body);
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/x-ndjson"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
 }
 
 async fn proxy(

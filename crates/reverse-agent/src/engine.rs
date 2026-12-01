@@ -4,8 +4,8 @@
 //! When the engine serves no metrics every reading stays [`UNKNOWN`] and a hint tells the
 //! operator how to turn them on.
 
-use std::collections::BTreeMap;
-use std::time::Duration;
+use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
 
 use http::StatusCode;
 use reverse_core::status::{EngineHint, EngineKind, UNKNOWN, UNKNOWN_F64};
@@ -16,6 +16,8 @@ use crate::upstream::Upstream;
 const PROBE_BUDGET: Duration = Duration::from_secs(3);
 const MAX_METRICS_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SMALL_BYTES: usize = 64 * 1024;
+/// vLLM counters only move while it generates; a window keeps the reported speed meaningful.
+const RATE_WINDOW: Duration = Duration::from_secs(30);
 
 /// One reading of the engine.
 #[derive(Debug, Clone, PartialEq)]
@@ -71,12 +73,54 @@ pub struct Memo {
     props_supported: Option<bool>,
     version_tried: bool,
     version: Option<String>,
+    /// vLLM generation-token counters over the rate window, oldest first.
+    vllm_tokens: VecDeque<(Instant, f64)>,
+    /// Whether a counter was read before; an empty window then means idle, not unread.
+    vllm_seen: bool,
 }
 
 impl Memo {
     /// Forgets everything: the engine may come back as a different server.
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// Turns a monotonic generation counter into a speed over the last [`RATE_WINDOW`].
+    ///
+    /// The counter only moves while the engine generates, so the window keeps the figure
+    /// meaningful between requests and lets it fall back to zero after the window passes.
+    fn token_rate(&mut self, total: f64, now: Instant) -> f64 {
+        if self
+            .vllm_tokens
+            .back()
+            .is_some_and(|(_, previous)| total < *previous)
+        {
+            self.vllm_tokens.clear();
+        }
+        let first_reading = !self.vllm_seen;
+        self.vllm_seen = true;
+        self.vllm_tokens.push_back((now, total));
+        while self
+            .vllm_tokens
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) > RATE_WINDOW)
+        {
+            self.vllm_tokens.pop_front();
+        }
+        let (Some((start, before)), Some((_, latest))) =
+            (self.vllm_tokens.front(), self.vllm_tokens.back())
+        else {
+            return UNKNOWN_F64;
+        };
+        let seconds = now.duration_since(*start).as_secs_f64();
+        if self.vllm_tokens.len() < 2 {
+            return if first_reading { UNKNOWN_F64 } else { 0.0 };
+        }
+        if seconds <= 0.0 {
+            UNKNOWN_F64
+        } else {
+            (latest - before) / seconds
+        }
     }
 }
 
@@ -91,7 +135,7 @@ pub async fn read(upstream: &Upstream, memo: &mut Memo, operator_slots: Option<i
     {
         Ok((StatusCode::OK, text)) => {
             reading.metrics_enabled = true;
-            apply_metrics(&mut reading, &parse_metrics(&text));
+            apply_metrics(&mut reading, &parse_metrics(&text), memo, Instant::now());
         }
         Ok((status, _)) => tracing::debug!(status = status.as_u16(), "engine.metrics_unavailable"),
         Err(error) => tracing::debug!(%error, "engine.metrics_failed"),
@@ -135,7 +179,12 @@ pub async fn read(upstream: &Upstream, memo: &mut Memo, operator_slots: Option<i
     reading
 }
 
-fn apply_metrics(reading: &mut Reading, samples: &BTreeMap<String, f64>) {
+fn apply_metrics(
+    reading: &mut Reading,
+    samples: &BTreeMap<String, f64>,
+    memo: &mut Memo,
+    now: Instant,
+) {
     let gauge = |name: &str| samples.get(name).copied();
     let count = |name: &str| gauge(name).map_or(UNKNOWN, to_count);
     let rate = |name: &str| gauge(name).map_or(UNKNOWN_F64, |v| v.max(0.0));
@@ -148,6 +197,13 @@ fn apply_metrics(reading: &mut Reading, samples: &BTreeMap<String, f64>) {
         reading.kind = EngineKind::Vllm;
         reading.running = count("vllm:num_requests_running");
         reading.queued = count("vllm:num_requests_waiting");
+        // vLLM exposes no throughput gauge in the versions we support: derive it from the
+        // monotonic generation-token counter, or use the gauge when a newer build adds one.
+        reading.tokens_per_second = match gauge("vllm:avg_generation_throughput_toks_per_s") {
+            Some(value) => value.max(0.0),
+            None => gauge("vllm:generation_tokens_total")
+                .map_or(UNKNOWN_F64, |total| memo.token_rate(total, now)),
+        };
     } else if samples.keys().any(|name| name.starts_with("llamacpp:")) {
         reading.kind = EngineKind::LlamaCpp;
         reading.running = count("llamacpp:requests_processing");
@@ -247,7 +303,12 @@ sglang:max_total_num_tokens{engine_type="unified",model_name="m",tp_rank="0"} 37
     fn reading(text: &str) -> Reading {
         let mut reading = Reading::unread();
         reading.metrics_enabled = true;
-        apply_metrics(&mut reading, &parse_metrics(text));
+        apply_metrics(
+            &mut reading,
+            &parse_metrics(text),
+            &mut Memo::default(),
+            Instant::now(),
+        );
         reading
     }
 
@@ -278,6 +339,41 @@ sglang:max_total_num_tokens{engine_type="unified",model_name="m",tp_rank="0"} 37
         assert_eq!(r.kind, EngineKind::Vllm);
         assert_eq!((r.running, r.queued), (5, 0));
         assert!(r.tokens_per_second < 0.0);
+    }
+
+    #[test]
+    fn vllm_throughput_is_derived_from_its_generation_counter() {
+        let mut memo = Memo::default();
+        let start = Instant::now();
+        let mut first = Reading::unread();
+        apply_metrics(
+            &mut first,
+            &parse_metrics("vllm:generation_tokens_total{model_name=\"m\"} 1000.0\n"),
+            &mut memo,
+            start,
+        );
+        assert_eq!(first.tokens_per_second, UNKNOWN_F64);
+        let mut second = Reading::unread();
+        apply_metrics(
+            &mut second,
+            &parse_metrics("vllm:generation_tokens_total{model_name=\"m\"} 1100.0\n"),
+            &mut memo,
+            start + Duration::from_secs(2),
+        );
+        assert!((second.tokens_per_second - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn vllm_speed_is_a_window_that_falls_back_to_zero_when_generation_stops() {
+        let mut memo = Memo::default();
+        let start = Instant::now();
+        assert_eq!(memo.token_rate(1000.0, start), UNKNOWN_F64);
+        assert!((memo.token_rate(1100.0, start + Duration::from_secs(2)) - 50.0).abs() < 1e-9);
+        assert!((memo.token_rate(1100.0, start + Duration::from_secs(4)) - 25.0).abs() < 1e-9);
+        assert_eq!(
+            memo.token_rate(1100.0, start + Duration::from_secs(40)),
+            0.0
+        );
     }
 
     #[test]

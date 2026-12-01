@@ -14,9 +14,9 @@ use serde::Deserialize;
 use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior, interval};
 
-use crate::capabilities;
 use crate::catalog::Catalog;
 use crate::error::DiscoveryError;
+use crate::servers::{self, Facts};
 use crate::upstream::Upstream;
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -38,10 +38,10 @@ struct EngineModel {
     tags: serde_json::Value,
 }
 
-/// The engine's model list plus the capability hints it reported for each id.
+/// The engine's model list plus the facts it reported for each id.
 struct EngineList {
     ids: Vec<String>,
-    hints: BTreeMap<ModelName, Vec<ModelTag>>,
+    facts: BTreeMap<ModelName, Facts>,
 }
 
 /// What the operator declared for this agent.
@@ -76,7 +76,7 @@ pub async fn run(
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut resolved: BTreeMap<ModelName, ModelMetadata> = BTreeMap::new();
     let mut unknown = HashSet::new();
-    let mut probes = capabilities::Memo::default();
+    let mut probes = servers::Memo::default();
     loop {
         tokio::select! {
             _ = ticker.tick() => {}
@@ -88,10 +88,12 @@ pub async fn run(
         };
         match &mut outcome {
             Ok(engine) => {
-                for (name, tags) in
-                    capabilities::read(&upstream, &engine.ids, &mut probes, PROBE_BUDGET).await
+                let mut probe_ids = engine.ids.clone();
+                probe_ids.extend(declared.extras.iter().map(|name| name.as_str().to_owned()));
+                for (name, facts) in
+                    servers::read(&upstream, &probe_ids, &mut probes, PROBE_BUDGET).await
                 {
-                    engine.hints.entry(name).or_default().extend(tags);
+                    engine.facts.entry(name).or_default().merge(facts);
                 }
             }
             Err(_) => probes.reset(),
@@ -99,7 +101,7 @@ pub async fn run(
         if let Ok(engine) = &outcome {
             let fresh = resolve_pass(
                 &engine.ids,
-                &engine.hints,
+                &engine.facts,
                 &declared,
                 catalog.as_deref(),
                 &resolved,
@@ -122,7 +124,7 @@ pub async fn run(
 /// cycles while the negative cache keeps them cheap.
 async fn resolve_pass(
     ids: &[String],
-    hints: &BTreeMap<ModelName, Vec<ModelTag>>,
+    facts: &BTreeMap<ModelName, Facts>,
     declared: &Declared,
     catalog: Option<&Catalog>,
     settled: &BTreeMap<ModelName, ModelMetadata>,
@@ -141,7 +143,7 @@ async fn resolve_pass(
         if catalog.is_none() && declared.tags.contains_key(&name) {
             continue;
         }
-        let has_hints = hints.get(&name).is_some_and(|tags| !tags.is_empty())
+        let has_hints = facts.get(&name).is_some_and(|facts| !facts.tags.is_empty())
             || declared.tags.contains_key(&name);
         if Instant::now() >= deadline {
             tracing::debug!("catalog.pass_budget_exhausted");
@@ -185,17 +187,23 @@ async fn fetch(upstream: &Upstream) -> Result<EngineList, DiscoveryError> {
         .to_bytes();
     let list: ModelList = serde_json::from_slice(&bytes)?;
     let mut ids = Vec::with_capacity(list.data.len());
-    let mut hints = BTreeMap::new();
+    let mut facts = BTreeMap::new();
     for model in list.data {
         if let Ok(name) = ModelName::parse(&model.id) {
             let tags = engine_hints(&model);
             if !tags.is_empty() {
-                hints.insert(name, tags);
+                facts.insert(
+                    name,
+                    Facts {
+                        tags,
+                        context_length: None,
+                    },
+                );
             }
         }
         ids.push(model.id);
     }
-    Ok(EngineList { ids, hints })
+    Ok(EngineList { ids, facts })
 }
 
 fn engine_hints(model: &EngineModel) -> Vec<ModelTag> {
@@ -270,7 +278,7 @@ fn publish(
 ) {
     let (available, models, rejected) = match outcome {
         Ok(engine) => {
-            let (models, rejected) = assemble(engine.ids, &engine.hints, declared, resolved);
+            let (models, rejected) = assemble(engine.ids, &engine.facts, declared, resolved);
             (true, models, rejected)
         }
         Err(error) => {
@@ -300,7 +308,7 @@ fn publish(
 /// A model with neither carries no tags rather than a guess.
 fn assemble(
     ids: Vec<String>,
-    hints: &BTreeMap<ModelName, Vec<ModelTag>>,
+    facts: &BTreeMap<ModelName, Facts>,
     declared: &Declared,
     resolved: &BTreeMap<ModelName, ModelMetadata>,
 ) -> (Vec<ModelEntry>, Vec<String>) {
@@ -321,10 +329,11 @@ fn assemble(
         .into_keys()
         .map(|name| {
             let hub = resolved.get(&name);
+            let engine = facts.get(&name);
             let mut tags = match declared.tags.get(&name) {
                 Some(declared) => declared.clone(),
                 None => {
-                    let mut merged = hints.get(&name).cloned().unwrap_or_default();
+                    let mut merged = engine.map(|facts| facts.tags.clone()).unwrap_or_default();
                     if let Some(hub) = hub {
                         merged.extend(hub.tags.iter().copied());
                     }
@@ -340,6 +349,9 @@ fn assemble(
                     hub_owner: hub.and_then(|metadata| metadata.hub_owner.clone()),
                     hub_avatar_url: hub.and_then(|metadata| metadata.hub_avatar_url.clone()),
                     author_safety_claim: hub.and_then(|metadata| metadata.author_safety_claim),
+                    context_length: engine
+                        .and_then(|facts| facts.context_length)
+                        .or_else(|| hub.and_then(|metadata| metadata.context_length)),
                 },
             }
         })
@@ -397,6 +409,7 @@ mod tests {
                     hub_owner: Some("qwen".to_owned()),
                     hub_avatar_url: Some("https://huggingface.co/avatar.png".to_owned()),
                     author_safety_claim: Some(AuthorSafetyClaim::Abliterated),
+                    ..ModelMetadata::default()
                 },
             ),
         ]);
@@ -427,8 +440,14 @@ mod tests {
     }
 
     #[test]
-    fn engine_hints_are_merged_with_hub_metadata() {
-        let hints = BTreeMap::from([(model("m"), vec![ModelTag::Tools])]);
+    fn engine_facts_are_merged_with_hub_metadata() {
+        let facts = BTreeMap::from([(
+            model("m"),
+            Facts {
+                tags: vec![ModelTag::Tools],
+                context_length: Some(131_072),
+            },
+        )]);
         let resolved = BTreeMap::from([(
             model("m"),
             ModelMetadata {
@@ -437,12 +456,13 @@ mod tests {
             },
         )]);
         let (models, rejected) =
-            assemble(vec!["m".into()], &hints, &Declared::default(), &resolved);
+            assemble(vec!["m".into()], &facts, &Declared::default(), &resolved);
         assert!(rejected.is_empty());
         assert_eq!(
             models[0].metadata.tags,
             vec![ModelTag::Text, ModelTag::Tools, ModelTag::Vision]
         );
+        assert_eq!(models[0].metadata.context_length, Some(131_072));
     }
 
     #[test]
@@ -491,7 +511,7 @@ mod tests {
         let resolved = BTreeMap::new();
         let engine = || EngineList {
             ids: vec!["m".into()],
-            hints: BTreeMap::new(),
+            facts: BTreeMap::new(),
         };
         publish(&tx, Ok(engine()), &declared, &resolved);
         publish(&tx, Ok(engine()), &declared, &resolved);
