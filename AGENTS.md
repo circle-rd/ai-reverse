@@ -210,7 +210,8 @@ must be written in English.** No exceptions.
   aliases.
 - Capability tags resolve in one order: `AGENT_MODEL_TAGS` (operator override,
   replaces everything else for the named model), otherwise the union of the
-  engine's own capability endpoints (`capabilities.rs`: Ollama, SGLang, llama.cpp),
+  engine's own capability endpoints (`servers/`: Ollama, SGLang, llama.cpp and vLLM; each server has
+  its own probe module),
   the `/v1/models` hints, and the hub's `pipeline_tag` mapped in `catalog.rs`; no
   tag when none applies. Never infer tags from the model name: names are not a
   stable classification and new families would silently misclassify.
@@ -275,6 +276,10 @@ crates/
     ├── src/tunnel.rs            # dial, upgrade, HTTP/2 serve, reconnect backoff
     ├── src/discovery.rs         # engine /v1/models polling, extras, validated snapshots
     ├── src/catalog.rs           # model tags from the Hugging Face pipeline_tag (cached)
+    ├── src/servers/             # per-server facts: tags and context window (Ollama, SGLang, llama.cpp, vLLM)
+    ├── src/engine.rs            # engine load from Prometheus metrics (vLLM, SGLang, llama.cpp)
+    ├── src/status.rs            # live status sampler exposed through the tunnel
+    ├── src/events.rs            # NDJSON model/status stream for the relay
     ├── src/proxy.rs             # request routing through the tunnel
     ├── src/upstream.rs          # engine HTTP client, key injection
     ├── src/hardware.rs          # self-reported host facts from /proc and /sys

@@ -147,6 +147,9 @@ pub struct InventoryModel {
     /// What the model author claims about its safety alignment, if the hub says so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_safety_claim: Option<AuthorSafetyClaim>,
+    /// Context window the engine reports for this model, in tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<u32>,
 }
 
 /// One connected node. A node that is absent from a snapshot is offline.
@@ -240,10 +243,12 @@ mod tests {
             name: "u-ada/Qwen/Qwen3".to_owned(),
             tags: vec![ModelTag::Text],
             author_safety_claim: Some(AuthorSafetyClaim::UncensoredAndAbliterated),
+            context_length: Some(131_072),
         };
         let json = serde_json::to_value(&model).unwrap();
         assert_eq!(json["name"], "u-ada/Qwen/Qwen3");
         assert_eq!(json["authorSafetyClaim"], "uncensored-and-abliterated");
+        assert_eq!(json["contextLength"], 131_072);
         let plain = InventoryModel {
             author_safety_claim: None,
             ..model

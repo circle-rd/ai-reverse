@@ -458,6 +458,7 @@ impl Registry {
                             name: format!("{client}/{model}"),
                             tags: metadata.tags.clone(),
                             author_safety_claim: metadata.author_safety_claim,
+                            context_length: metadata.context_length,
                         })
                         .collect(),
                 })

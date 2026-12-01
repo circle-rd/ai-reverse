@@ -317,7 +317,7 @@ of the models in it.
 - **Push.** `POST` of `{ relayId, generatedAt, nodes[] }` (`generatedAt` is Unix
   milliseconds and never goes backwards). Each node has `nodeId` (the agent instance id),
   `ownerSub`, `ownerName` (`u-<username>`), `hardware`, `status` and `models[]`
-  (`{ name, tags, authorSafetyClaim? }`). A node absent from a snapshot is offline; on
+  (`{ name, tags, authorSafetyClaim?, contextLength? }`). A node absent from a snapshot is offline; on
   shutdown the relay pushes one last snapshot with no node. No IP address or hostname is
   sent. The header `x-relay-signature: t=<unix seconds>,v1=<hex>` is the HMAC-SHA256 of
   `<t>.<body>` with the shared secret; the receiver checks it in constant time and refuses
@@ -436,6 +436,9 @@ downstream consumers (LiteLLM, dashboards, SDKs) use to classify it.
   model snapshots and status samples, so a model change reaches LiteLLM without
   waiting for the next poll; a relay that gets `404` falls back to polling
   `/_agent/models` and `/_agent/status`.
+  Each model carries the context window its engine reports (vLLM `max_model_len`,
+  llama.cpp `n_ctx`, SGLang `context_length`, Ollama `*.context_length`) and the
+  relay publishes it to LiteLLM as `max_input_tokens`.
   - **Engine metrics.** The engine family is recognised from its Prometheus
     metrics (`sglang:`, `vllm:`, `llamacpp:`). Start the engine with its metrics
     option (`--enable-metrics` for SGLang, `--metrics` for llama.cpp) or the

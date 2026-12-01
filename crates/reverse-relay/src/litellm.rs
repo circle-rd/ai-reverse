@@ -29,6 +29,8 @@ pub struct Managed {
     pub hub_owner: Option<String>,
     pub hub_avatar_url: Option<String>,
     pub author_safety_claim: Option<AuthorSafetyClaim>,
+    /// Context window recorded in `model_info` as `max_input_tokens`.
+    pub max_input_tokens: Option<u32>,
     /// Routing mode recorded in `model_info`.
     pub mode: Option<String>,
     /// Capability flags recorded in `model_info`.
@@ -112,6 +114,7 @@ fn managed_rows(list: ModelInfoList) -> Vec<Managed> {
                 hub_owner: info.hub_owner,
                 hub_avatar_url: info.hub_avatar_url,
                 author_safety_claim: info.author_safety_claim,
+                max_input_tokens: info.max_input_tokens,
                 mode: info.mode,
                 supports: Supports {
                     function_calling: info.supports_function_calling,
@@ -155,6 +158,8 @@ struct RowInfo {
     hub_avatar_url: Option<String>,
     #[serde(default)]
     author_safety_claim: Option<AuthorSafetyClaim>,
+    #[serde(default)]
+    max_input_tokens: Option<u32>,
     #[serde(default, deserialize_with = "null_to_false")]
     supports_function_calling: bool,
     #[serde(default, deserialize_with = "null_to_false")]
@@ -228,6 +233,8 @@ struct NewModelInfo<'a> {
     hub_avatar_url: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     author_safety_claim: Option<AuthorSafetyClaim>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_input_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     hardware: Option<&'a [HardwareInfo]>,
     /// The owner's decision as received, kept to tell whether the deployment is current.
@@ -343,6 +350,7 @@ impl LiteLlm {
                 hub_owner: metadata.hub_owner.as_deref(),
                 hub_avatar_url: metadata.hub_avatar_url.as_deref(),
                 author_safety_claim: metadata.author_safety_claim,
+                max_input_tokens: metadata.context_length,
                 hardware: (!public_hardware.is_empty()).then_some(&public_hardware),
                 reverse_settings: settings,
                 costs: Costs::of(settings),
@@ -386,6 +394,42 @@ mod tests {
         assert!(managed[0].supports.function_calling);
         assert!(!managed[0].supports.vision);
         assert!(managed[0].hardware.is_empty());
+    }
+
+    #[test]
+    fn publishes_the_context_window_as_max_input_tokens() {
+        let info = NewModelInfo {
+            managed_by: MANAGED_BY,
+            client_id: "u-a",
+            created_by: "u-a",
+            reverse_name: "u-a/m".to_owned(),
+            tags: Vec::new(),
+            hub_owner: None,
+            hub_avatar_url: None,
+            author_safety_claim: None,
+            max_input_tokens: Some(262_144),
+            hardware: None,
+            reverse_settings: None,
+            costs: None,
+            mode: None,
+            supports_function_calling: None,
+            supports_vision: None,
+            supports_video_input: None,
+            supports_audio_input: None,
+            supports_audio_output: None,
+        };
+        let value = serde_json::to_value(info).unwrap();
+        assert_eq!(value["max_input_tokens"], 262_144);
+    }
+
+    #[test]
+    fn reads_the_context_window_recorded_on_a_deployment() {
+        let list: ModelInfoList = serde_json::from_str(
+            r#"{"data":[{"model_info":{"id":"1","managed_by":"reverse-relay","reverse_name":"u-bmz/m","max_input_tokens":262144}}]}"#,
+        )
+        .expect("a row with a context window");
+        let managed = managed_rows(list);
+        assert_eq!(managed[0].max_input_tokens, Some(262_144));
     }
 
     #[test]

@@ -193,6 +193,9 @@ pub struct ModelMetadata {
     pub hub_avatar_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_safety_claim: Option<AuthorSafetyClaim>,
+    /// Context window the engine reports for this model, in tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,6 +286,7 @@ mod tests {
                 hub_owner: Some("owner".to_owned()),
                 hub_avatar_url: Some("https://huggingface.co/avatar.png".to_owned()),
                 author_safety_claim: Some(AuthorSafetyClaim::UncensoredAndAbliterated),
+                context_length: None,
             },
         };
         assert_eq!(

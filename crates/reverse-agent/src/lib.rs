@@ -2,7 +2,6 @@
 
 pub mod auth;
 pub mod benchmark;
-pub mod capabilities;
 pub mod catalog;
 pub mod config;
 pub mod credential;
@@ -14,6 +13,7 @@ pub mod gpu;
 pub mod hardware;
 pub mod host;
 pub mod proxy;
+pub mod servers;
 pub mod status;
 #[cfg(test)]
 mod test_support;
