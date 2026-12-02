@@ -71,10 +71,14 @@ impl CatalogueNotifier {
 
     async fn attempt(&self) -> Result<(), NotifyError> {
         let token = self.token().await?;
+        // auth-service parses a POST body as JSON; an empty body without a content type is
+        // refused with 415, so send an empty object.
         let response = self
             .http
             .post(format!("{}{NOTIFY_PATH}", self.issuer))
             .bearer_auth(token.expose())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body("{}")
             .send()
             .await?;
         match response.status() {
@@ -95,11 +99,10 @@ impl CatalogueNotifier {
         if discovery.issuer.trim_end_matches('/') != self.issuer {
             return Err(NotifyError::IssuerMismatch);
         }
-        let body = form_body(&[
-            ("grant_type", "client_credentials"),
-            ("scope", SCOPE),
-            ("resource", &self.issuer),
-        ])?;
+        // No `resource`: the relay client is not linked to a protected resource, and
+        // asking for one makes auth-service answer `invalid_target`. The notify route
+        // authorises on the scope, and a token without an audience is accepted there.
+        let body = form_body(&[("grant_type", "client_credentials"), ("scope", SCOPE)])?;
         let grant: Grant = self
             .http
             .post(discovery.token_endpoint)
@@ -151,16 +154,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_token_request_carries_the_grant_scope_and_audience() {
-        let body = form_body(&[
-            ("grant_type", "client_credentials"),
-            ("scope", SCOPE),
-            ("resource", "https://auth.example.com"),
-        ])
-        .unwrap();
+    fn the_token_request_carries_the_grant_and_scope_without_a_resource() {
+        let body = form_body(&[("grant_type", "client_credentials"), ("scope", SCOPE)]).unwrap();
         assert_eq!(
             body,
-            "grant_type=client_credentials&scope=gateway%3Ainventory%3Async&resource=https%3A%2F%2Fauth.example.com"
+            "grant_type=client_credentials&scope=gateway%3Ainventory%3Async"
         );
     }
 
