@@ -177,6 +177,11 @@ async fn fetch(upstream: &Upstream) -> Result<EngineList, DiscoveryError> {
     let response = upstream
         .send(Method::GET, "/v1/models", HeaderMap::new(), empty())
         .await?;
+    if response.status() == http::StatusCode::NOT_FOUND {
+        return fetch_tei(upstream)
+            .await?
+            .ok_or(DiscoveryError::Status(http::StatusCode::NOT_FOUND));
+    }
     if !response.status().is_success() {
         return Err(DiscoveryError::Status(response.status()));
     }
@@ -204,6 +209,33 @@ async fn fetch(upstream: &Upstream) -> Result<EngineList, DiscoveryError> {
         ids.push(model.id);
     }
     Ok(EngineList { ids, facts })
+}
+
+/// Falls back to TEI's server info endpoint when the OpenAI model-list route is absent.
+async fn fetch_tei(upstream: &Upstream) -> Result<Option<EngineList>, DiscoveryError> {
+    let (status, text) = upstream
+        .get_text("/info", servers::tei::MAX_INFO_BYTES, FETCH_TIMEOUT)
+        .await?;
+    if status == http::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if status != http::StatusCode::OK {
+        return Err(DiscoveryError::Status(status));
+    }
+    let info: serde_json::Value = serde_json::from_str(&text)?;
+    let Some(id) = servers::tei::model_name(&info) else {
+        return Ok(None);
+    };
+    let id = id.to_owned();
+    let mut facts = BTreeMap::new();
+    if let Ok(name) = ModelName::parse(&id) {
+        facts.insert(name, servers::tei::facts_from_info(&info));
+    }
+    tracing::info!(model = %id, "engine.tei_discovered");
+    Ok(Some(EngineList {
+        ids: vec![id],
+        facts,
+    }))
 }
 
 fn engine_hints(model: &EngineModel) -> Vec<ModelTag> {
@@ -362,10 +394,36 @@ fn assemble(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{Route, upstream_serving};
     use reverse_core::wire::AuthorSafetyClaim;
 
     fn model(name: &str) -> ModelName {
         ModelName::parse(name).unwrap()
+    }
+
+    #[tokio::test]
+    async fn discovery_falls_back_to_tei_info_when_openai_model_list_is_absent() {
+        let routes: &[Route] = &[(
+            "/info",
+            200,
+            r#"{"served_model_name":"pplx-embed-v1-0.6b","model_type":{"embedding":{"pooling":"mean"}},"max_input_length":2048}"#,
+        )];
+        let upstream = upstream_serving(routes).await;
+        let engine = fetch(&upstream).await.unwrap();
+        assert_eq!(engine.ids, ["pplx-embed-v1-0.6b"]);
+        let facts = &engine.facts[&model("pplx-embed-v1-0.6b")];
+        assert_eq!(facts.tags, vec![ModelTag::Embedding]);
+        assert_eq!(facts.context_length, Some(2048));
+    }
+
+    #[tokio::test]
+    async fn a_non_tei_info_response_does_not_mask_the_missing_model_list() {
+        let routes: &[Route] = &[("/info", 200, r#"{"model_id":"model"}"#)];
+        let upstream = upstream_serving(routes).await;
+        assert!(matches!(
+            fetch(&upstream).await,
+            Err(DiscoveryError::Status(http::StatusCode::NOT_FOUND))
+        ));
     }
 
     #[test]

@@ -365,8 +365,9 @@ downstream consumers (LiteLLM, dashboards, SDKs) use to classify it.
   | SGLang | `GET /model_info`, or `/get_model_info` | `is_generation` → `text` or `embedding`; `has_image_understanding` → `vision`; `has_audio_understanding` → `speech` |
   | llama.cpp | `GET /props` | `modalities` (`vision`, `audio`, `video`); a `chat_template` → `text`; `chat_template_caps.supports_tools` → `tools` |
   | vLLM | none | nothing: the hub or the override decides |
+  | TEI | `GET /info` (also used when `/v1/models` is absent) | `model_type.embedding` → `embedding`; `model_type.reranker` → `rerank`; `max_input_length` → context window |
 
-  The engine facts describe the one model SGLang or llama.cpp serves, so they apply
+  The engine facts describe the one model SGLang, llama.cpp or TEI serves, so they apply
   to every id it announces. Typical hub mappings are `feature-extraction` →
   `embedding`, `text-generation` → `text`, `image-text-to-text` → `text` +
   `vision`, `text-to-image` → `image`, `automatic-speech-recognition` →
@@ -437,15 +438,18 @@ downstream consumers (LiteLLM, dashboards, SDKs) use to classify it.
   waiting for the next poll; a relay that gets `404` falls back to polling
   `/_agent/models` and `/_agent/status`.
   Each model carries the context window its engine reports (vLLM `max_model_len`,
-  llama.cpp `n_ctx`, SGLang `context_length`, Ollama `*.context_length`) and the
-  relay publishes it to LiteLLM as `max_input_tokens`.
-  - **Engine metrics.** The engine family is recognised from its Prometheus
-    metrics (`sglang:`, `vllm:`, `llamacpp:`). Start the engine with its metrics
-    option (`--enable-metrics` for SGLang, `--metrics` for llama.cpp) or the
-    status carries `hint: "metrics-disabled"`. llama.cpp reports its slot count
-    through `/props`; SGLang and vLLM do not expose their capacity, so set
-    `AGENT_MAX_SLOTS` or the status carries `hint: "capacity-not-exposed"`.
-    Without engine metrics the load falls back to the requests crossing the agent.
+  llama.cpp `n_ctx`, SGLang `context_length`, Ollama `*.context_length`, TEI
+  `max_input_length`) and the relay publishes it to LiteLLM as `max_input_tokens`.
+  - **Engine metrics.** The family is recognised from its Prometheus metrics
+    (`sglang:`, `vllm:`, `llamacpp:`); TEI is recognised from `/info`. Start the
+    engine with its metrics option (`--enable-metrics` for SGLang, `--metrics` for
+    llama.cpp) or the status carries `hint: "metrics-disabled"`. llama.cpp reports
+    its slot count through `/props`; TEI reports maximum concurrent requests through
+    `/info.max_concurrent_requests`; SGLang and vLLM do not expose their capacity,
+    so set `AGENT_MAX_SLOTS` or the status carries `hint: "capacity-not-exposed"`.
+    TEI's `te_queue_size` is used when exported; embedding throughput is not a
+    generated-token rate and is left unknown. Without engine metrics, load falls
+    back to the requests crossing the agent.
   - **GPU figures** come from `nvtop -s` (NVIDIA on x86 and ARM, AMD, Intel), run by
     the agent with an empty environment. It uses the first `nvtop` on its `PATH`: an
     agent installed natively uses the host's, and the container image uses the 3.4.0 it

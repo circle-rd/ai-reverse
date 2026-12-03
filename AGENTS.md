@@ -276,8 +276,8 @@ crates/
     ├── src/tunnel.rs            # dial, upgrade, HTTP/2 serve, reconnect backoff
     ├── src/discovery.rs         # engine /v1/models polling, extras, validated snapshots
     ├── src/catalog.rs           # model tags from the Hugging Face pipeline_tag (cached)
-    ├── src/servers/             # per-server facts: tags and context window (Ollama, SGLang, llama.cpp, vLLM)
-    ├── src/engine.rs            # engine load from Prometheus metrics (vLLM, SGLang, llama.cpp)
+    ├── src/servers/             # per-server facts: tags and context window (Ollama, SGLang, llama.cpp, vLLM, TEI)
+    ├── src/engine.rs            # engine load from Prometheus metrics and TEI capacity (vLLM, SGLang, llama.cpp, TEI)
     ├── src/status.rs            # live status sampler exposed through the tunnel
     ├── src/events.rs            # NDJSON model/status stream for the relay
     ├── src/proxy.rs             # request routing through the tunnel

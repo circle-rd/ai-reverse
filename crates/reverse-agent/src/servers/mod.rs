@@ -8,6 +8,7 @@
 mod llama_cpp;
 mod ollama;
 mod sglang;
+pub(crate) mod tei;
 mod vllm;
 
 use std::collections::BTreeMap;
@@ -51,6 +52,8 @@ enum Family {
     Sglang,
     /// llama.cpp `llama-server`: `/props`.
     LlamaCpp,
+    /// Hugging Face Text Embeddings Inference: `/info`.
+    Tei,
     /// vLLM: `/v1/models`, which carries `max_model_len`.
     Vllm,
     /// Any other server.
@@ -117,11 +120,13 @@ pub async fn read(
                 }
             }
         }
-        Some(family @ (Family::Sglang | Family::LlamaCpp)) => {
+        Some(family @ (Family::Sglang | Family::LlamaCpp | Family::Tei)) => {
             if memo.server.is_none() {
                 memo.server = match family {
                     Family::Sglang => sglang::facts(upstream, deadline).await,
-                    _ => llama_cpp::facts(upstream, deadline).await,
+                    Family::LlamaCpp => llama_cpp::facts(upstream, deadline).await,
+                    Family::Tei => tei::facts(upstream, deadline).await,
+                    _ => None,
                 };
             }
             if let Some(facts) = &memo.server {
@@ -215,7 +220,12 @@ async fn detect(upstream: &Upstream, deadline: Instant) -> Option<Family> {
             Some(Family::LlamaCpp)
         }
         _ => {
-            if vllm::answers(&ask(upstream, "/v1/models", None, deadline).await?) {
+            if matches!(
+                ask(upstream, "/info", None, deadline).await?,
+                Answer::Json(value) if tei::is_info(&value)
+            ) {
+                Some(Family::Tei)
+            } else if vllm::answers(&ask(upstream, "/v1/models", None, deadline).await?) {
                 Some(Family::Vllm)
             } else {
                 Some(Family::Other)
@@ -288,6 +298,12 @@ mod tests {
         "/v1/models",
         200,
         r#"{"data":[{"id":"m","owned_by":"vllm","max_model_len":262144}]}"#,
+    )];
+
+    const TEI: &[Route] = &[(
+        "/info",
+        200,
+        r#"{"served_model_name":"pplx-embed-v1-0.6b","model_type":{"embedding":{"pooling":"mean"}},"max_input_length":2048,"max_concurrent_requests":512,"version":"1.9.4"}"#,
     )];
 
     fn ids(names: &[&str]) -> Vec<String> {
@@ -372,6 +388,27 @@ mod tests {
         assert_eq!(memo.family, Some(Family::Vllm));
         assert!(found[&name("m")].tags.is_empty());
         assert_eq!(found[&name("m")].context_length, Some(262144));
+    }
+
+    #[tokio::test]
+    async fn a_tei_engine_reports_embedding_context_and_is_memoized() {
+        let upstream = upstream_serving(TEI).await;
+        let ids = ids(&["pplx-embed-v1-0.6b"]);
+        let mut memo = Memo::default();
+        let found = read(&upstream, &ids, &mut memo, Duration::from_secs(5)).await;
+        assert_eq!(memo.family, Some(Family::Tei));
+        assert_eq!(
+            found[&name("pplx-embed-v1-0.6b")].tags,
+            vec![ModelTag::Embedding]
+        );
+        assert_eq!(
+            found[&name("pplx-embed-v1-0.6b")].context_length,
+            Some(2048)
+        );
+        assert_eq!(
+            read(&upstream, &ids, &mut memo, Duration::from_secs(5)).await,
+            found
+        );
     }
 
     #[tokio::test]

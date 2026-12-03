@@ -62,12 +62,7 @@ pub async fn run(
         let gpus = gpu::read(unified, host.memory_used_percent).await;
         let inflight = inputs.inflight.load(Ordering::Relaxed);
 
-        // Without engine metrics the requests crossing this agent are the best load signal.
-        let running = if reading.running == UNKNOWN {
-            i32::try_from(inflight).unwrap_or(i32::MAX)
-        } else {
-            reading.running
-        };
+        let running = reported_running(reading.running, inflight);
         let state = ServingState::from_load(available, running, reading.queued, reading.max_slots);
         let hint = if available { reading.hint() } else { None };
         let benchmark = inputs.benchmark.borrow().clone();
@@ -82,7 +77,7 @@ pub async fn run(
                 available,
                 metrics_enabled: reading.metrics_enabled,
                 max_slots: reading.max_slots,
-                running_requests: reading.running,
+                running_requests: running,
                 queued_requests: reading.queued,
                 tokens_per_second: reading.tokens_per_second,
                 hint,
@@ -91,6 +86,14 @@ pub async fn run(
             gpus,
             benchmark,
         });
+    }
+}
+
+fn reported_running(engine_running: i32, inflight: u32) -> i32 {
+    if engine_running == UNKNOWN {
+        i32::try_from(inflight).unwrap_or(i32::MAX)
+    } else {
+        engine_running
     }
 }
 
@@ -121,6 +124,13 @@ impl Drop for InflightGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_engine_load_falls_back_to_proxy_inflight_requests() {
+        assert_eq!(reported_running(UNKNOWN, 3), 3);
+        assert_eq!(reported_running(1, 3), 1);
+        assert_eq!(reported_running(UNKNOWN, 0), 0);
+    }
 
     #[test]
     fn the_guard_counts_only_while_alive() {
