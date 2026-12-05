@@ -5,6 +5,7 @@ use serde_json::Value;
 use tokio::time::Instant;
 
 use super::{Answer, Facts, ask, context_of, finish};
+use crate::hub_id::hub_id;
 use crate::upstream::Upstream;
 
 pub(crate) const MAX_INFO_BYTES: usize = 64 * 1024;
@@ -54,6 +55,10 @@ pub(crate) fn facts_from_info(value: &Value) -> Facts {
     Facts {
         tags: finish(tags),
         context_length: value.get("max_input_length").and_then(context_of),
+        hub_id: value
+            .get("model_id")
+            .and_then(Value::as_str)
+            .and_then(hub_id),
     }
 }
 

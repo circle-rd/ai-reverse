@@ -12,6 +12,7 @@ pub mod events;
 pub mod gpu;
 pub mod hardware;
 pub mod host;
+mod hub_id;
 pub mod proxy;
 pub mod servers;
 pub mod status;

@@ -457,7 +457,7 @@ impl Registry {
                         .map(|(model, metadata)| InventoryModel {
                             name: format!("{client}/{model}"),
                             tags: metadata.tags.clone(),
-                            author_safety_claim: metadata.author_safety_claim,
+                            uncensored: metadata.uncensored,
                             context_length: metadata.context_length,
                         })
                         .collect(),

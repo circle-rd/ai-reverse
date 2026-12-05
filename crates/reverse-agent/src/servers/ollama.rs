@@ -26,6 +26,7 @@ pub(super) async fn facts(
     Some(Facts {
         tags: finish(hints_of(value.get("capabilities"))),
         context_length: context_length(&value),
+        hub_id: None,
     })
 }
 

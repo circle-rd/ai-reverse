@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::status::AgentStatus;
-use crate::wire::{AuthorSafetyClaim, HardwareInfo, ModelTag};
+use crate::wire::{HardwareInfo, ModelTag};
 
 /// Most parallel requests an owner may allow on one model.
 pub const MAX_SLOTS_LIMIT: u32 = 100_000;
@@ -144,9 +144,9 @@ pub struct InventoryModel {
     pub name: String,
     /// Capability tags.
     pub tags: Vec<ModelTag>,
-    /// What the model author claims about its safety alignment, if the hub says so.
+    /// Whether the model author advertises the model as uncensored, when the hub says so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub author_safety_claim: Option<AuthorSafetyClaim>,
+    pub uncensored: Option<bool>,
     /// Context window the engine reports for this model, in tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_length: Option<u32>,
@@ -238,25 +238,25 @@ mod tests {
     }
 
     #[test]
-    fn an_inventory_model_carries_the_authors_safety_claim_when_the_hub_reported_it() {
+    fn an_inventory_model_carries_the_uncensored_flag_when_the_hub_reported_it() {
         let model = InventoryModel {
             name: "u-ada/Qwen/Qwen3".to_owned(),
             tags: vec![ModelTag::Text],
-            author_safety_claim: Some(AuthorSafetyClaim::UncensoredAndAbliterated),
+            uncensored: Some(true),
             context_length: Some(131_072),
         };
         let json = serde_json::to_value(&model).unwrap();
         assert_eq!(json["name"], "u-ada/Qwen/Qwen3");
-        assert_eq!(json["authorSafetyClaim"], "uncensored-and-abliterated");
+        assert_eq!(json["uncensored"], true);
         assert_eq!(json["contextLength"], 131_072);
         let plain = InventoryModel {
-            author_safety_claim: None,
+            uncensored: None,
             ..model
         };
         assert!(
             serde_json::to_value(&plain)
                 .unwrap()
-                .get("authorSafetyClaim")
+                .get("uncensored")
                 .is_none()
         );
     }

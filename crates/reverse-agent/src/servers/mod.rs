@@ -32,6 +32,8 @@ pub struct Facts {
     pub tags: Vec<ModelTag>,
     /// Context window in tokens, when the server reports it.
     pub context_length: Option<u32>,
+    /// Hub id of the served weights (`namespace/repo`), when the server reports one.
+    pub hub_id: Option<String>,
 }
 
 impl Facts {
@@ -41,6 +43,9 @@ impl Facts {
         self.tags.sort();
         self.tags.dedup();
         self.context_length = self.context_length.or(other.context_length);
+        if self.hub_id.is_none() {
+            self.hub_id = other.hub_id;
+        }
     }
 }
 
@@ -279,7 +284,7 @@ mod tests {
     const SGLANG: &[Route] = &[(
         "/model_info",
         200,
-        r#"{"model_path":"m","is_generation":true,"has_image_understanding":true,"has_audio_understanding":false,"context_length":131072}"#,
+        r#"{"model_path":"/models/dealignai/Qwen3.8-Flash-Next-ABLITERATED-NVFP4","is_generation":true,"has_image_understanding":true,"has_audio_understanding":false,"context_length":131072}"#,
     )];
 
     const SGLANG_EMBEDDING: &[Route] = &[(
@@ -291,13 +296,13 @@ mod tests {
     const LLAMA: &[Route] = &[(
         "/props",
         200,
-        r#"{"total_slots":4,"default_generation_settings":{"n_ctx":8192},"chat_template":"{{ messages }}","modalities":{"vision":true,"audio":false,"video":false},"chat_template_caps":{"supports_tools":true,"supports_parallel_tool_calls":false}}"#,
+        r#"{"total_slots":4,"model_path":"/models/org/Repo-Q4_K_M/model-Q4_K_M.gguf","default_generation_settings":{"n_ctx":8192},"chat_template":"{{ messages }}","modalities":{"vision":true,"audio":false,"video":false},"chat_template_caps":{"supports_tools":true,"supports_parallel_tool_calls":false}}"#,
     )];
 
     const VLLM: &[Route] = &[(
         "/v1/models",
         200,
-        r#"{"data":[{"id":"m","owned_by":"vllm","max_model_len":262144}]}"#,
+        r#"{"data":[{"id":"m","owned_by":"vllm","root":"dealignai/Qwen3.8-Flash-Next-ABLITERATED-NVFP4","max_model_len":262144}]}"#,
     )];
 
     const TEI: &[Route] = &[(
@@ -345,6 +350,10 @@ mod tests {
         let facts = &found[&name("m")];
         assert_eq!(facts.tags, vec![ModelTag::Text, ModelTag::Vision]);
         assert_eq!(facts.context_length, Some(131072));
+        assert_eq!(
+            facts.hub_id.as_deref(),
+            Some("dealignai/Qwen3.8-Flash-Next-ABLITERATED-NVFP4")
+        );
     }
 
     #[tokio::test]
@@ -378,6 +387,7 @@ mod tests {
             vec![ModelTag::Text, ModelTag::Tools, ModelTag::Vision]
         );
         assert_eq!(facts.context_length, Some(8192));
+        assert_eq!(facts.hub_id.as_deref(), Some("org/Repo-Q4_K_M"));
     }
 
     #[tokio::test]
@@ -388,6 +398,10 @@ mod tests {
         assert_eq!(memo.family, Some(Family::Vllm));
         assert!(found[&name("m")].tags.is_empty());
         assert_eq!(found[&name("m")].context_length, Some(262144));
+        assert_eq!(
+            found[&name("m")].hub_id.as_deref(),
+            Some("dealignai/Qwen3.8-Flash-Next-ABLITERATED-NVFP4")
+        );
     }
 
     #[tokio::test]

@@ -82,7 +82,7 @@ pub fn plan(wanted: &BTreeMap<(ClientId, ModelName), Advertised>, actual: &[Mana
                     row.tags == wanted_tags
                         && row.hub_owner.as_deref() == metadata.hub_owner.as_deref()
                         && row.hub_avatar_url.as_deref() == metadata.hub_avatar_url.as_deref()
-                        && row.author_safety_claim == metadata.author_safety_claim
+                        && row.uncensored == metadata.uncensored
                         && row.max_input_tokens == metadata.context_length
                         && row.created_by.as_deref() == Some(client.as_str())
                         && row.mode.as_deref() == publish.mode
@@ -248,7 +248,7 @@ pub async fn run(
 mod tests {
     use super::*;
     use crate::litellm::Supports;
-    use reverse_core::wire::{AuthorSafetyClaim, HardwareKind, ModelTag};
+    use reverse_core::wire::{HardwareKind, ModelTag};
 
     fn pair(client: &str, model: &str) -> (ClientId, ModelName) {
         (
@@ -304,7 +304,7 @@ mod tests {
             tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
             hub_owner: None,
             hub_avatar_url: None,
-            author_safety_claim: None,
+            uncensored: None,
             max_input_tokens: None,
             mode: publish.mode.map(str::to_owned),
             supports: publish.supports,
@@ -371,7 +371,7 @@ mod tests {
             tags: vec![ModelTag::Text],
             hub_owner: Some("Org".to_owned()),
             hub_avatar_url: Some("https://cdn-avatars.huggingface.co/avatar.png".to_owned()),
-            author_safety_claim: Some(AuthorSafetyClaim::Abliterated),
+            uncensored: Some(true),
             context_length: Some(131_072),
         };
         let wanted = BTreeMap::from([(
@@ -385,11 +385,11 @@ mod tests {
         let mut actual = row("1", Some("u-tester/Org/model"), &["text"]);
         actual.hub_owner = metadata.hub_owner.clone();
         actual.hub_avatar_url = metadata.hub_avatar_url.clone();
-        actual.author_safety_claim = metadata.author_safety_claim;
+        actual.uncensored = metadata.uncensored;
         actual.max_input_tokens = metadata.context_length;
         assert_eq!(plan(&wanted, &[actual.clone()]), Plan::default());
 
-        actual.author_safety_claim = None;
+        actual.uncensored = None;
         let plan = plan(&wanted, &[actual]);
         assert_eq!(plan.delete, vec!["1".to_owned()]);
         assert_eq!(plan.create[0].metadata, metadata);

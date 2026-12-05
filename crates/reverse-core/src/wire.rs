@@ -174,14 +174,6 @@ impl ModelTag {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AuthorSafetyClaim {
-    Uncensored,
-    Abliterated,
-    UncensoredAndAbliterated,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelMetadata {
@@ -191,8 +183,9 @@ pub struct ModelMetadata {
     pub hub_owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_avatar_url: Option<String>,
+    /// Whether the model author advertises it as uncensored (hub tags only), when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub author_safety_claim: Option<AuthorSafetyClaim>,
+    pub uncensored: Option<bool>,
     /// Context window the engine reports for this model, in tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_length: Option<u32>,
@@ -278,14 +271,14 @@ mod tests {
     }
 
     #[test]
-    fn model_metadata_uses_camel_case_and_kebab_case_claims() {
+    fn model_metadata_serializes_the_uncensored_flag() {
         let entry = ModelEntry {
             id: "owner/model".to_owned(),
             metadata: ModelMetadata {
                 tags: vec![],
                 hub_owner: Some("owner".to_owned()),
                 hub_avatar_url: Some("https://huggingface.co/avatar.png".to_owned()),
-                author_safety_claim: Some(AuthorSafetyClaim::UncensoredAndAbliterated),
+                uncensored: Some(true),
                 context_length: None,
             },
         };
@@ -296,7 +289,7 @@ mod tests {
                 "tags": [],
                 "hubOwner": "owner",
                 "hubAvatarUrl": "https://huggingface.co/avatar.png",
-                "authorSafetyClaim": "uncensored-and-abliterated"
+                "uncensored": true
             })
         );
         assert_eq!(

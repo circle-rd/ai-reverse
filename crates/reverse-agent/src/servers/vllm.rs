@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use tokio::time::Instant;
 
 use super::{Answer, Facts, ask, context_of, finish, hints_of};
+use crate::hub_id::hub_id;
 use crate::upstream::Upstream;
 
 /// Recognises a vLLM answer among servers that expose no capability endpoint.
@@ -52,6 +53,7 @@ pub(super) async fn facts(
             Facts {
                 tags: finish(tags),
                 context_length: model.get("max_model_len").and_then(context_of),
+                hub_id: model.get("root").and_then(Value::as_str).and_then(hub_id),
             },
         );
     }

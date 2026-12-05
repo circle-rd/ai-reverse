@@ -150,19 +150,28 @@ async fn resolve_pass(
             break;
         }
         match catalog {
-            Some(catalog) => match catalog.resolve(&name).await {
-                Some(metadata) => {
-                    fresh.insert(name, metadata);
-                }
-                None => {
-                    if !has_hints && unknown.insert(name.clone()) {
-                        tracing::warn!(
-                            model = %name,
-                            "models.tags_unknown; no engine or hub tag, declare AGENT_MODEL_TAGS to classify it"
-                        );
+            Some(catalog) => {
+                // The weights path the engine reports identifies the hub repository far
+                // better than the served name does.
+                let key = facts
+                    .get(&name)
+                    .and_then(|facts| facts.hub_id.as_deref())
+                    .and_then(|raw| ModelName::parse(raw).ok())
+                    .unwrap_or_else(|| name.clone());
+                match catalog.resolve(&key).await {
+                    Some(metadata) => {
+                        fresh.insert(name, metadata);
+                    }
+                    None => {
+                        if !has_hints && unknown.insert(name.clone()) {
+                            tracing::warn!(
+                                model = %name,
+                                "models.tags_unknown; no engine or hub tag, declare AGENT_MODEL_TAGS to classify it"
+                            );
+                        }
                     }
                 }
-            },
+            }
             None => {
                 if !has_hints && unknown.insert(name.clone()) {
                     tracing::debug!(model = %name, "models.tags_disabled");
@@ -202,6 +211,7 @@ async fn fetch(upstream: &Upstream) -> Result<EngineList, DiscoveryError> {
                     Facts {
                         tags,
                         context_length: None,
+                        hub_id: None,
                     },
                 );
             }
@@ -380,7 +390,7 @@ fn assemble(
                     tags,
                     hub_owner: hub.and_then(|metadata| metadata.hub_owner.clone()),
                     hub_avatar_url: hub.and_then(|metadata| metadata.hub_avatar_url.clone()),
-                    author_safety_claim: hub.and_then(|metadata| metadata.author_safety_claim),
+                    uncensored: hub.and_then(|metadata| metadata.uncensored),
                     context_length: engine
                         .and_then(|facts| facts.context_length)
                         .or_else(|| hub.and_then(|metadata| metadata.context_length)),
@@ -395,7 +405,6 @@ fn assemble(
 mod tests {
     use super::*;
     use crate::test_support::{Route, upstream_serving};
-    use reverse_core::wire::AuthorSafetyClaim;
 
     fn model(name: &str) -> ModelName {
         ModelName::parse(name).unwrap()
@@ -466,7 +475,7 @@ mod tests {
                     tags: vec![ModelTag::Text],
                     hub_owner: Some("qwen".to_owned()),
                     hub_avatar_url: Some("https://huggingface.co/avatar.png".to_owned()),
-                    author_safety_claim: Some(AuthorSafetyClaim::Abliterated),
+                    uncensored: Some(true),
                     ..ModelMetadata::default()
                 },
             ),
@@ -491,10 +500,7 @@ mod tests {
             models[1].metadata.hub_avatar_url.as_deref(),
             Some("https://huggingface.co/avatar.png")
         );
-        assert_eq!(
-            models[1].metadata.author_safety_claim,
-            Some(AuthorSafetyClaim::Abliterated)
-        );
+        assert_eq!(models[1].metadata.uncensored, Some(true));
     }
 
     #[test]
@@ -504,6 +510,7 @@ mod tests {
             Facts {
                 tags: vec![ModelTag::Tools],
                 context_length: Some(131_072),
+                hub_id: None,
             },
         )]);
         let resolved = BTreeMap::from([(
