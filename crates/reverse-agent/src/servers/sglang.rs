@@ -5,8 +5,24 @@ use serde_json::Value;
 use tokio::time::Instant;
 
 use super::{Answer, Facts, ask, context_of, finish, flag};
-use crate::hub_id::hub_id;
 use crate::upstream::Upstream;
+
+/// Only the model path, for servers that expose it next to an Ollama-compatible API.
+pub(super) async fn hub_id(upstream: &Upstream, deadline: Instant) -> Option<String> {
+    for path in ["/model_info", "/get_model_info"] {
+        match ask(upstream, path, None, deadline).await {
+            Some(Answer::Json(value)) => {
+                return value
+                    .get("model_path")
+                    .and_then(Value::as_str)
+                    .and_then(crate::hub_id::hub_id);
+            }
+            Some(Answer::Absent) => continue,
+            None => return None,
+        }
+    }
+    None
+}
 
 pub(super) async fn facts(upstream: &Upstream, deadline: Instant) -> Option<Facts> {
     let value = match ask(upstream, "/model_info", None, deadline).await? {
@@ -24,7 +40,7 @@ pub(super) async fn facts(upstream: &Upstream, deadline: Instant) -> Option<Fact
         hub_id: value
             .get("model_path")
             .and_then(Value::as_str)
-            .and_then(hub_id),
+            .and_then(crate::hub_id::hub_id),
     })
 }
 

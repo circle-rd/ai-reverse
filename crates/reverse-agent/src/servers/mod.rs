@@ -76,6 +76,9 @@ pub struct Memo {
     per_model: BTreeMap<String, Facts>,
     /// vLLM answered once; an empty map is a real answer, not a failure to retry.
     vllm_done: bool,
+    /// `/model_info` hub id for server pairs where an Ollama API sits in front of an engine
+    /// that also speaks the SGLang protocol; `Some(None)` once tried and found absent.
+    server_hub_id: Option<Option<String>>,
 }
 
 impl Memo {
@@ -114,6 +117,10 @@ pub async fn read(
     let mut found = BTreeMap::new();
     match memo.family {
         Some(Family::Ollama) => {
+            if memo.server_hub_id.is_none() {
+                memo.server_hub_id = Some(sglang::hub_id(upstream, deadline).await);
+            }
+            let server_hub_id = memo.server_hub_id.clone().flatten();
             for name in names {
                 if !memo.per_model.contains_key(name.as_str())
                     && let Some(facts) = ollama::facts(upstream, &name, deadline).await
@@ -121,7 +128,11 @@ pub async fn read(
                     memo.per_model.insert(name.as_str().to_owned(), facts);
                 }
                 if let Some(facts) = memo.per_model.get(name.as_str()) {
-                    found.insert(name, facts.clone());
+                    let mut facts = facts.clone();
+                    if facts.hub_id.is_none() {
+                        facts.hub_id = server_hub_id.clone();
+                    }
+                    found.insert(name, facts);
                 }
             }
         }
@@ -317,6 +328,37 @@ mod tests {
 
     fn name(raw: &str) -> ModelName {
         ModelName::parse(raw).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_ollama_api_in_front_of_sglang_still_finds_the_hub_path() {
+        const OLLAMA_OVER_SGLANG: &[Route] = &[
+            ("/api/tags", 200, r#"{"models":[]}"#),
+            (
+                "/api/show",
+                200,
+                r#"{"capabilities":["completion","tools"],"model_info":{"qwen3.context_length":262144}}"#,
+            ),
+            (
+                "/model_info",
+                200,
+                r#"{"model_path":"dealignai/Qwen3.8-Flash-Next-ABLITERATED-NVFP4","is_generation":true,"context_length":262144}"#,
+            ),
+        ];
+        let upstream = upstream_serving(OLLAMA_OVER_SGLANG).await;
+        let found = read(
+            &upstream,
+            &ids(&["qwen3.8-flash-next"]),
+            &mut Memo::default(),
+            Duration::from_secs(5),
+        )
+        .await;
+        let facts = &found[&name("qwen3.8-flash-next")];
+        assert_eq!(facts.tags, vec![ModelTag::Text, ModelTag::Tools]);
+        assert_eq!(
+            facts.hub_id.as_deref(),
+            Some("dealignai/Qwen3.8-Flash-Next-ABLITERATED-NVFP4")
+        );
     }
 
     #[tokio::test]
