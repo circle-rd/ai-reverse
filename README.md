@@ -533,6 +533,41 @@ injects the driver libraries that nvtop reads, they are not in the image. Withou
 the same image runs, and the GPU figures stay empty. See
 `deploy/agent/compose.example.yml`.
 
+## GPU node (`reverse-gpu`)
+
+`reverse-gpu` shares the GPUs of one team (`gpu://<team-slug>`). It dials the same
+relay with the same device flow, but asks for the `gpu:serve` scope and serves
+`/_agent/gpu*` through the tunnel. It runs on the host as an unprivileged user
+with rootless Podman and NVIDIA CDI; the Docker/Podman socket is never mounted
+into it (exception E4 in [AGENTS.md](AGENTS.md)).
+
+Build the sandbox image and publish it by digest, then install the node:
+
+```sh
+docker build -t ghcr.io/circle-rd/jupyverse-gpu:<version> deploy/gpu-image
+docker push ghcr.io/circle-rd/jupyverse-gpu:<version>
+docker inspect --format '{{index .RepoDigests 0}}' ghcr.io/circle-rd/jupyverse-gpu:<version>
+
+cargo build --release -p reverse-gpu
+deploy/gpu/install.sh \
+  --team team-a \
+  --image "ghcr.io/circle-rd/jupyverse-gpu@sha256:<digest>" \
+  --indexes 0
+journalctl --user -u reverse-gpu -f
+```
+
+On first start the node prints a verification URL and code to stderr; the owner
+approves it. The refresh token is stored with mode 0600 and an `invalid_grant`
+forgets it and re-enrols. Each job runs the pinned image with `--network=none`,
+`--read-only`, `--cap-drop=ALL`, `no-new-privileges`, no host volume, memory/CPU/
+PID/tmpfs limits and only the granted `nvidia.com/gpu=<idx>` devices. The image
+entrypoint starts a local ipykernel and emits the NDJSON events; it never sees
+the caller's token, identity or IP. Results cross a safe codec (JSON, base64
+bytes, `.npy` arrays with `allow_pickle=False`); pickle is never used.
+
+`GPU_RUNTIME=fake` accepts jobs without starting a container, which is useful
+for a dry run.
+
 ## Run with Cargo
 
 ```bash
@@ -563,8 +598,11 @@ crates/
 ├── reverse-core/    # wire contract, validated identifiers, env parsing,
 │                    # secrets, bounded bodies, tunnel allowlist, logging, shutdown
 ├── reverse-agent/   # binary: device flow, tunnel, discovery, proxy, engine client
+├── reverse-gpu/     # binary: team GPU pool node, one sandboxed container per job
 └── reverse-relay/   # binary: tunnel termination, token verification, model registrar
 deploy/agent/        # pull-based compose example + .env.example
+deploy/gpu/          # reverse-gpu env example + systemd --user unit
+deploy/gpu-image/    # pinned CUDA image (Jupyverse/ipykernel runner)
 deploy/relay/        # Traefik-ready compose example + .env.example
 ```
 

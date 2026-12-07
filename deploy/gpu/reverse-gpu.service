@@ -1,0 +1,23 @@
+[Unit]
+Description=RAIVERSED GPU sharing node
+Documentation=https://github.com/circle-rd/ai-reverse
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/reverse-gpu/env
+ExecStart=%h/.local/bin/reverse-gpu
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/share/reverse-gpu
+# Rootless Podman needs an unprivileged user namespace; the node never mounts a
+# runtime socket into itself and never runs a job container with a host mount.
+LimitNOFILE=65536
+
+[Install]
+WantedBy=default.target

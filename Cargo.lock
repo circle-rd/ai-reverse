@@ -860,6 +860,7 @@ dependencies = [
 name = "reverse-core"
 version = "0.3.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "futures-util",
  "http",
@@ -874,6 +875,26 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zeroize",
+]
+
+[[package]]
+name = "reverse-gpu"
+version = "0.3.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "reverse-agent",
+ "reverse-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

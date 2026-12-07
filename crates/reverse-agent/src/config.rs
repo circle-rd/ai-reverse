@@ -9,6 +9,8 @@ use reverse_core::host_identity::{HostId, HostName};
 use reverse_core::ids::ModelName;
 use reverse_core::secret::SecretString;
 use reverse_core::wire::ModelTag;
+
+use crate::node::{AuthSettings, NodeConfig};
 const DEFAULT_MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_CREDENTIAL_FILE: &str = "/var/lib/reverse-agent/credential";
 const DEFAULT_HF_URL: &str = "https://huggingface.co";
@@ -232,6 +234,28 @@ impl Config {
             benchmark,
             status_poll: env.duration_secs("AGENT_STATUS_POLL_SECS", 5)?,
         })
+    }
+}
+
+impl Config {
+    /// The subset a tunnel node needs, so another node binary can reuse the
+    /// device flow and connection loop without the agent's engine settings.
+    #[must_use]
+    pub fn node(&self) -> NodeConfig {
+        NodeConfig {
+            relay: self.relay.clone(),
+            auth: AuthSettings {
+                issuer: self.auth_issuer.clone(),
+                client_id: self.auth_client_id.clone(),
+                resource: self.auth_resource.clone(),
+                scope: self.auth_scope.clone(),
+                credential_file: self.credential_file.clone(),
+                label: "reverse-agent".to_owned(),
+            },
+            connect_timeout: self.connect_timeout,
+            reconnect_min: self.reconnect_min,
+            reconnect_max: self.reconnect_max,
+        }
     }
 }
 

@@ -1,0 +1,350 @@
+//! Typed GPU node configuration, validated at startup.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use reverse_agent::node::{AuthSettings, NodeConfig};
+use reverse_core::config::{BaseUrl, ConfigError, Env};
+
+const DEFAULT_MAX_JOBS: u32 = 2;
+const DEFAULT_MAX_JOB_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_MAX_CODE_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_MAX_TIMEOUT_SECS: u64 = 3600;
+const DEFAULT_CREDENTIAL_FILE: &str = "/var/lib/reverse-gpu/credential";
+const DEFAULT_MEMORY_MB: u64 = 16384;
+const DEFAULT_CPUS: u32 = 8;
+const DEFAULT_PIDS: u64 = 2048;
+const DEFAULT_TMPFS_MB: u64 = 8192;
+const DEFAULT_SCOPE: &str = "openid profile offline_access gpu:serve";
+
+/// Which sandbox runtime starts the job containers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeKind {
+    /// Rootless Podman through the `podman` CLI.
+    Podman,
+    /// In-process fake used by tests and dry runs.
+    Fake,
+}
+
+/// Everything the GPU node needs, validated at startup.
+#[derive(Debug)]
+pub struct GpuConfig {
+    /// Team (organization slug) whose pool this node joins.
+    pub team: String,
+    /// Concurrent jobs accepted.
+    pub max_jobs: u32,
+    /// Container image, pinned by digest.
+    pub image: String,
+    /// Device indexes the node offers.
+    pub allowed_indexes: Vec<u32>,
+    /// Sandbox runtime.
+    pub runtime: RuntimeKind,
+    /// Largest job body accepted.
+    pub max_job_bytes: usize,
+    /// Largest function source accepted.
+    pub max_code_bytes: usize,
+    /// Hard ceiling on `timeoutSecs`.
+    pub max_timeout: Duration,
+    /// Container memory ceiling in MiB.
+    pub memory_mb: u64,
+    /// Container CPU ceiling.
+    pub cpus: u32,
+    /// Container process ceiling.
+    pub pids: u64,
+    /// Container writable tmpfs size in MiB.
+    pub tmpfs_mb: u64,
+    /// Device flow and tunnel settings.
+    pub node: NodeConfig,
+}
+
+impl GpuConfig {
+    /// Reads and validates the configuration.
+    pub fn from_env<F: Fn(&str) -> Option<String>>(env: &Env<F>) -> Result<Self, ConfigError> {
+        let relay = BaseUrl::parse("GPU_RELAY_URL", &env.required("GPU_RELAY_URL")?)?;
+        let insecure = env.flag("GPU_INSECURE_TRANSPORT")?;
+        let issuer = BaseUrl::parse("GPU_AUTH_ISSUER", &env.required("GPU_AUTH_ISSUER")?)?;
+        for (key, url) in [("GPU_RELAY_URL", &relay), ("GPU_AUTH_ISSUER", &issuer)] {
+            if url.scheme() != &http::uri::Scheme::HTTPS && !url.is_loopback() && !insecure {
+                return Err(ConfigError::invalid(
+                    key,
+                    "plain-text transport to a non-loopback host requires GPU_INSECURE_TRANSPORT=true",
+                ));
+            }
+        }
+
+        let team = env.required("GPU_TEAM")?;
+        if !valid_slug(&team) {
+            return Err(ConfigError::invalid(
+                "GPU_TEAM",
+                "expected a lowercase team slug (a-z0-9 and '-')",
+            ));
+        }
+
+        let client_id = env
+            .optional("GPU_AUTH_CLIENT_ID")?
+            .unwrap_or_else(|| "reverse-agent".to_owned());
+        if client_id.is_empty()
+            || client_id.len() > 128
+            || !client_id.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(ConfigError::invalid(
+                "GPU_AUTH_CLIENT_ID",
+                "expected 1 to 128 printable ASCII characters",
+            ));
+        }
+        let resource = BaseUrl::parse(
+            "GPU_AUTH_RESOURCE",
+            &env.optional("GPU_AUTH_RESOURCE")?
+                .unwrap_or_else(|| relay.origin()),
+        )?;
+        let scope = env
+            .optional("GPU_AUTH_SCOPE")?
+            .unwrap_or_else(|| DEFAULT_SCOPE.to_owned());
+        if scope.is_empty() || !scope.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
+            return Err(ConfigError::invalid(
+                "GPU_AUTH_SCOPE",
+                "expected space-separated scope tokens",
+            ));
+        }
+
+        let max_jobs = env
+            .optional("GPU_MAX_JOBS")?
+            .map(|raw| raw.parse::<u32>())
+            .transpose()
+            .map_err(|_| ConfigError::invalid("GPU_MAX_JOBS", "expected a positive integer"))?
+            .unwrap_or(DEFAULT_MAX_JOBS);
+        if max_jobs == 0 || max_jobs > 64 {
+            return Err(ConfigError::invalid(
+                "GPU_MAX_JOBS",
+                "must be between 1 and 64",
+            ));
+        }
+
+        let image = env.required("GPU_IMAGE")?;
+        if !pinned_image(&image) {
+            return Err(ConfigError::invalid(
+                "GPU_IMAGE",
+                "must be pinned by digest (image@sha256:<64 hex>)",
+            ));
+        }
+
+        let allowed_indexes = parse_indexes(&env.required("GPU_ALLOWED_INDEXES")?)?;
+        if allowed_indexes.len() > 64 {
+            return Err(ConfigError::invalid(
+                "GPU_ALLOWED_INDEXES",
+                "at most 64 devices",
+            ));
+        }
+
+        let runtime = match env.optional("GPU_RUNTIME")?.as_deref() {
+            None | Some("podman") => RuntimeKind::Podman,
+            Some("fake") => RuntimeKind::Fake,
+            Some(_) => {
+                return Err(ConfigError::invalid(
+                    "GPU_RUNTIME",
+                    "expected podman or fake",
+                ));
+            }
+        };
+
+        let reconnect_min = env.duration_secs("GPU_RECONNECT_MIN_SECS", 1)?;
+        let reconnect_max = env.duration_secs("GPU_RECONNECT_MAX_SECS", 30)?;
+        if reconnect_min > reconnect_max {
+            return Err(ConfigError::invalid(
+                "GPU_RECONNECT_MIN_SECS",
+                "must not exceed GPU_RECONNECT_MAX_SECS",
+            ));
+        }
+
+        let config = Self {
+            team,
+            max_jobs,
+            image,
+            allowed_indexes,
+            runtime,
+            max_job_bytes: env.bytes("GPU_MAX_JOB_BYTES", DEFAULT_MAX_JOB_BYTES)?,
+            max_code_bytes: env.bytes("GPU_MAX_CODE_BYTES", DEFAULT_MAX_CODE_BYTES)?,
+            max_timeout: env.duration_secs("GPU_MAX_TIMEOUT_SECS", DEFAULT_MAX_TIMEOUT_SECS)?,
+            memory_mb: env
+                .optional("GPU_MEMORY_MB")?
+                .map(|raw| raw.parse::<u64>())
+                .transpose()
+                .map_err(|_| ConfigError::invalid("GPU_MEMORY_MB", "expected a positive integer"))?
+                .unwrap_or(DEFAULT_MEMORY_MB),
+            cpus: env
+                .optional("GPU_CPUS")?
+                .map(|raw| raw.parse::<u32>())
+                .transpose()
+                .map_err(|_| ConfigError::invalid("GPU_CPUS", "expected a positive integer"))?
+                .unwrap_or(DEFAULT_CPUS),
+            pids: env
+                .optional("GPU_PIDS")?
+                .map(|raw| raw.parse::<u64>())
+                .transpose()
+                .map_err(|_| ConfigError::invalid("GPU_PIDS", "expected a positive integer"))?
+                .unwrap_or(DEFAULT_PIDS),
+            tmpfs_mb: env
+                .optional("GPU_TMPFS_MB")?
+                .map(|raw| raw.parse::<u64>())
+                .transpose()
+                .map_err(|_| ConfigError::invalid("GPU_TMPFS_MB", "expected a positive integer"))?
+                .unwrap_or(DEFAULT_TMPFS_MB),
+            node: NodeConfig {
+                relay,
+                auth: AuthSettings {
+                    issuer,
+                    client_id,
+                    resource,
+                    scope,
+                    credential_file: PathBuf::from(
+                        env.optional("GPU_CREDENTIAL_FILE")?
+                            .unwrap_or_else(|| DEFAULT_CREDENTIAL_FILE.to_owned()),
+                    ),
+                    label: "reverse-gpu".to_owned(),
+                },
+                connect_timeout: env.duration_secs("GPU_CONNECT_TIMEOUT_SECS", 5)?,
+                reconnect_min,
+                reconnect_max,
+            },
+        };
+        if config.memory_mb == 0 || config.cpus == 0 || config.pids == 0 || config.tmpfs_mb == 0 {
+            return Err(ConfigError::invalid(
+                "GPU_MEMORY_MB",
+                "container limits must be greater than zero",
+            ));
+        }
+        Ok(config)
+    }
+}
+
+/// A team slug: exactly the GPU pool locator grammar.
+#[must_use]
+pub fn valid_slug(slug: &str) -> bool {
+    let mut bytes = slug.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    slug.len() <= 63
+        && (first.is_ascii_lowercase() || first.is_ascii_digit())
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Whether `image` carries an immutable `@sha256:` digest.
+#[must_use]
+pub fn pinned_image(image: &str) -> bool {
+    let Some((_, digest)) = image.rsplit_once("@sha256:") else {
+        return false;
+    };
+    digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_indexes(raw: &str) -> Result<Vec<u32>, ConfigError> {
+    let mut indexes = Vec::new();
+    for part in raw.split(',') {
+        let index = part
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| ConfigError::invalid("GPU_ALLOWED_INDEXES", "expected integers"))?;
+        if indexes.contains(&index) {
+            return Err(ConfigError::invalid(
+                "GPU_ALLOWED_INDEXES",
+                "duplicate index",
+            ));
+        }
+        indexes.push(index);
+    }
+    indexes.sort_unstable();
+    Ok(indexes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    const BASE: [(&str, &str); 5] = [
+        ("GPU_RELAY_URL", "http://127.0.0.1:8443"),
+        ("GPU_AUTH_ISSUER", "http://127.0.0.1:9000"),
+        ("GPU_TEAM", "team-a"),
+        (
+            "GPU_IMAGE",
+            "ghcr.io/circle-rd/jupyverse-gpu@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ),
+        ("GPU_ALLOWED_INDEXES", "0"),
+    ];
+
+    fn load(extra: &[(&str, &str)]) -> Result<GpuConfig, ConfigError> {
+        let map: HashMap<String, String> = BASE
+            .iter()
+            .chain(extra.iter())
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        GpuConfig::from_env(&Env::new(move |key| map.get(key).cloned()))
+    }
+
+    #[test]
+    fn loads_a_minimal_loopback_setup() {
+        let cfg = load(&[]).unwrap();
+        assert_eq!(cfg.team, "team-a");
+        assert_eq!(cfg.node.auth.scope, DEFAULT_SCOPE);
+        assert_eq!(cfg.node.auth.label, "reverse-gpu");
+        assert_eq!(cfg.allowed_indexes, vec![0]);
+        assert_eq!(cfg.max_jobs, DEFAULT_MAX_JOBS);
+        assert_eq!(cfg.runtime, RuntimeKind::Podman);
+    }
+
+    #[test]
+    fn the_team_slug_matches_the_pool_locator_grammar() {
+        assert!(valid_slug("team-a"));
+        assert!(valid_slug("a"));
+        for bad in ["", "-team", "Team-a", "team_a", "team/a", &"a".repeat(64)] {
+            assert!(!valid_slug(bad), "{bad}");
+        }
+        assert!(load(&[("GPU_TEAM", "Team-a")]).is_err());
+    }
+
+    #[test]
+    fn the_image_must_be_pinned_by_digest() {
+        assert!(!pinned_image("ghcr.io/x/y:latest"));
+        assert!(!pinned_image("ghcr.io/x/y@sha256:short"));
+        assert!(pinned_image(BASE[3].1));
+        assert!(load(&[("GPU_IMAGE", "ghcr.io/x/y:latest")]).is_err());
+    }
+
+    #[test]
+    fn indexes_are_unique_and_sorted() {
+        let cfg = load(&[("GPU_ALLOWED_INDEXES", "2,0,1")]).unwrap();
+        assert_eq!(cfg.allowed_indexes, vec![0, 1, 2]);
+        assert!(load(&[("GPU_ALLOWED_INDEXES", "0,0")]).is_err());
+        assert!(load(&[("GPU_ALLOWED_INDEXES", "x")]).is_err());
+    }
+
+    #[test]
+    fn limits_are_bounded() {
+        assert!(load(&[("GPU_MAX_JOBS", "0")]).is_err());
+        assert!(load(&[("GPU_MAX_JOBS", "65")]).is_err());
+        assert!(load(&[("GPU_MAX_TIMEOUT_SECS", "0")]).is_err());
+    }
+
+    #[test]
+    fn plain_text_to_a_remote_host_needs_the_flag() {
+        assert!(load(&[("GPU_RELAY_URL", "http://relay.lan:8443")]).is_err());
+        assert!(
+            load(&[
+                ("GPU_RELAY_URL", "http://relay.lan:8443"),
+                ("GPU_INSECURE_TRANSPORT", "true"),
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn the_runtime_is_explicit() {
+        assert_eq!(
+            load(&[("GPU_RUNTIME", "fake")]).unwrap().runtime,
+            RuntimeKind::Fake
+        );
+        assert!(load(&[("GPU_RUNTIME", "docker")]).is_err());
+    }
+}
