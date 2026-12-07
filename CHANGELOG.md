@@ -37,7 +37,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   attach/pool sync at tunnel open, a pool registry with leases and prices, the
   public `POST /gpu/v1/pools/{slug}/jobs` and `DELETE /gpu/v1/jobs/{id}` routes,
   offline `gpu:execute` verification, wallet `canSpend` and debits, one provider
-  usage record per completed job, and GPU nodes/prices in the signed inventory.
+  usage record per completed paid job (free pools are not billed and record no
+  usage), and GPU nodes/prices in the signed inventory.
 - `reverse-core`: GPU wire types (`GpuInfo`, `GpuJobRequest`, `GpuEvent`,
   `GpuJobSubmission`), `TunnelKind` and the GPU inventory fields.
 
