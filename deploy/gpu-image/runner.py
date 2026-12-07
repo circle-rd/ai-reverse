@@ -202,7 +202,11 @@ def run(job: dict[str, Any]) -> int:
         if reply["content"].get("status") != "ok":
             failed = True
         if not failed and result_text is not None:
-            emit({"type": "result", "data": b64encode(result_text.encode("utf-8"))})
+            encoded = b64encode(result_text.encode("utf-8"))
+            if len(encoded) > MAX_TEXT * 16:
+                emit({"type": "error", "ename": "ResultTooLarge", "evalue": "the result exceeds the frame limit", "traceback": []})
+            else:
+                emit({"type": "result", "data": encoded})
         return 0 if not failed else 1
     finally:
         client.stop_channels()

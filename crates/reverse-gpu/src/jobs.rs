@@ -71,6 +71,17 @@ struct JobHandle {
     done: StdArc<Notify>,
 }
 
+/// What happened after a cancellation request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// The job finished (or was stopped) within the wait bound.
+    Done,
+    /// The job did not finish within the wait bound.
+    TimedOut,
+    /// No running job had that lease id.
+    Unknown,
+}
+
 /// Why a job was refused.
 #[derive(Debug, Error)]
 pub enum JobRejection {
@@ -163,7 +174,7 @@ impl JobManager {
     }
 
     /// Requests cancellation and waits (bounded) until the sandbox is gone.
-    pub async fn cancel_and_wait(&self, lease_id: &str, wait: Duration) -> bool {
+    pub async fn cancel_and_wait(&self, lease_id: &str, wait: Duration) -> CancelOutcome {
         let done = {
             let running = self.running.lock().await;
             match running.get(lease_id) {
@@ -175,8 +186,14 @@ impl JobManager {
             }
         };
         match done {
-            Some(done) => tokio::time::timeout(wait, done.notified()).await.is_ok(),
-            None => false,
+            Some(done) => {
+                if tokio::time::timeout(wait, done.notified()).await.is_ok() {
+                    CancelOutcome::Done
+                } else {
+                    CancelOutcome::TimedOut
+                }
+            }
+            None => CancelOutcome::Unknown,
         }
     }
 }
@@ -345,10 +362,11 @@ mod tests {
         );
         let rx = manager.start(request(), &[0]).await.expect("admit");
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(
+        assert_eq!(
             manager
                 .cancel_and_wait("lease-1", Duration::from_secs(1))
-                .await
+                .await,
+            CancelOutcome::Done
         );
         let events = collect(rx).await;
         assert!(seen.load(Ordering::SeqCst));

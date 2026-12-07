@@ -14,7 +14,7 @@ use reverse_core::wire::{
 };
 
 use crate::events;
-use crate::jobs::{JobManager, JobRejection};
+use crate::jobs::{CancelOutcome, JobManager, JobRejection};
 
 /// Routes relay-initiated GPU requests. It is only reachable through the
 /// tunnel; the relay has already verified the user token.
@@ -104,16 +104,24 @@ impl GpuHandler {
     }
 
     async fn cancel(&self, id: &str) -> Response<ProxyBody> {
-        if self
+        match self
             .manager
             .cancel_and_wait(id, std::time::Duration::from_secs(30))
             .await
         {
-            let mut response = Response::new(empty());
-            *response.status_mut() = StatusCode::NO_CONTENT;
-            response
-        } else {
-            error_response(StatusCode::NOT_FOUND, "unknown_lease", "unknown lease")
+            CancelOutcome::Done => {
+                let mut response = Response::new(empty());
+                *response.status_mut() = StatusCode::NO_CONTENT;
+                response
+            }
+            CancelOutcome::TimedOut => error_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                "cancel_timeout",
+                "the job did not stop in time",
+            ),
+            CancelOutcome::Unknown => {
+                error_response(StatusCode::NOT_FOUND, "unknown_lease", "unknown lease")
+            }
         }
     }
 }

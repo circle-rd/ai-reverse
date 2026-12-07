@@ -203,6 +203,7 @@ async fn cleanup(lease_id: &str) {
             .args(["rm", "--force", &format!("reverse-gpu-{lease_id}")])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .status(),
     )
     .await;
