@@ -147,6 +147,13 @@ pub struct GpuSettings {
     pub team_slug: String,
     /// Dollars per GPU-hour, as the owner typed it.
     pub price_usd_per_gpu_hour: Price,
+    /// Devices one job may request from this pool.
+    #[serde(default = "default_max_gpus")]
+    pub max_gpus: u32,
+}
+
+fn default_max_gpus() -> u32 {
+    8
 }
 
 /// One lease a GPU node is serving, as the inventory sees it.

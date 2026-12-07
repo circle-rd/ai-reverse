@@ -51,12 +51,18 @@ struct Node {
     last_used: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PoolSettings {
+    price: String,
+    max_gpus: u32,
+}
+
 #[derive(Default)]
 struct Inner {
     next_generation: u64,
     next_use: u64,
     teams: HashMap<String, Vec<Node>>,
-    prices: BTreeMap<String, String>,
+    settings: BTreeMap<String, PoolSettings>,
     active_by_user: HashMap<String, usize>,
     queued: usize,
 }
@@ -102,6 +108,8 @@ pub enum AcquireError {
     UnknownPool,
     /// The consumer already holds its allowed number of leases.
     PerUserLimit,
+    /// The job asks for more devices than the owner allows.
+    TooManyGpus,
     /// Every node is at capacity.
     Full,
     /// The bounded wait queue is full.
@@ -245,7 +253,19 @@ impl GpuRegistry {
     /// The current price of the pool, when the owner set one.
     #[must_use]
     pub fn price(&self, team_slug: &str) -> Option<String> {
-        self.lock().prices.get(team_slug).cloned()
+        self.lock()
+            .settings
+            .get(team_slug)
+            .map(|entry| entry.price.clone())
+    }
+
+    /// The devices one job may request from the pool (8 until the owner decides).
+    #[must_use]
+    pub fn max_gpus(&self, team_slug: &str) -> u32 {
+        self.lock()
+            .settings
+            .get(team_slug)
+            .map_or(8, |entry| entry.max_gpus)
     }
 
     /// Takes a bounded place in the wait queue, or refuses when it is full.
@@ -417,21 +437,24 @@ impl GpuRegistry {
 
     /// Applies the owner's price for every team; returns whether anything changed.
     pub fn set_settings(&self, settings: &[GpuSettings]) -> bool {
-        let prices: BTreeMap<String, String> = settings
+        let values: BTreeMap<String, PoolSettings> = settings
             .iter()
             .filter(|entry| reverse_core::wire::valid_pool_slug(&entry.team_slug))
             .map(|entry| {
                 (
                     entry.team_slug.clone(),
-                    entry.price_usd_per_gpu_hour.as_str().to_owned(),
+                    PoolSettings {
+                        price: entry.price_usd_per_gpu_hour.as_str().to_owned(),
+                        max_gpus: entry.max_gpus,
+                    },
                 )
             })
             .collect();
         let mut inner = self.lock();
-        if inner.prices == prices {
+        if inner.settings == values {
             return false;
         }
-        inner.prices = prices;
+        inner.settings = values;
         drop(inner);
         self.inventory_changed.notify_one();
         true
@@ -628,11 +651,14 @@ mod tests {
         assert!(registry.set_settings(&[GpuSettings {
             team_slug: "team-a".to_owned(),
             price_usd_per_gpu_hour: price,
+            max_gpus: 4,
         }]));
         assert_eq!(registry.price("team-a").as_deref(), Some("1.5"));
+        assert_eq!(registry.max_gpus("team-a"), 4);
         assert!(!registry.set_settings(&[GpuSettings {
             team_slug: "team-a".to_owned(),
             price_usd_per_gpu_hour: reverse_core::inventory::Price::parse("1.5").expect("price"),
+            max_gpus: 4,
         }]));
     }
 }

@@ -120,6 +120,13 @@ async fn submit(
             "gpus must be between 1 and 8",
         );
     }
+    if submission.gpus > state.registry.max_gpus(pool) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "gpus_exceed_pool_limit",
+            "the pool owner allows fewer GPUs per job",
+        );
+    }
     let timeout = submission
         .timeout_secs
         .unwrap_or(DEFAULT_TIMEOUT_SECS)
@@ -175,7 +182,7 @@ async fn submit(
     {
         Ok(route) => route,
         Err(AcquireError::UnknownPool | AcquireError::Full) => return pool_unavailable(),
-        Err(AcquireError::QueueFull | AcquireError::PerUserLimit) => {
+        Err(AcquireError::QueueFull | AcquireError::PerUserLimit | AcquireError::TooManyGpus) => {
             return error_response(
                 StatusCode::TOO_MANY_REQUESTS,
                 "pool_busy",
