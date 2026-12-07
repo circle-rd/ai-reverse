@@ -9,6 +9,7 @@ mod runtime;
 
 use std::sync::Arc;
 
+use reverse_agent::error::TunnelError;
 use reverse_agent::tunnel;
 use reverse_core::wire::GpuInfo;
 use thiserror::Error;
@@ -26,6 +27,9 @@ pub enum RunError {
     /// The host does not expose the configured devices.
     #[error(transparent)]
     Info(#[from] info::GpuInfoError),
+    /// The tunnel could not start or ended with an error.
+    #[error(transparent)]
+    Tunnel(#[from] TunnelError),
 }
 
 /// Runs the GPU node until `shutdown` flips to `true`.
@@ -51,6 +55,7 @@ pub async fn run(config: GpuConfig, shutdown: watch::Receiver<bool>) -> Result<(
             max_code_bytes: config.max_code_bytes,
             max_jobs: config.max_jobs,
             max_timeout: config.max_timeout,
+            max_gpus: u32::try_from(info.gpus.len()).unwrap_or(u32::MAX),
         },
     ));
     let handler = Arc::new(GpuHandler::new(info.clone(), manager, config.max_job_bytes));
@@ -61,7 +66,7 @@ pub async fn run(config: GpuConfig, shutdown: watch::Receiver<bool>) -> Result<(
         "gpu.starting"
     );
     let node = Arc::new(config.node);
-    tunnel::run_with(node, handler, shutdown).await;
+    tunnel::run_with(node, handler, shutdown).await?;
     Ok(())
 }
 

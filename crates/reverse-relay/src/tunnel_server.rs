@@ -127,7 +127,11 @@ pub async fn handle(
             "GPU sharing is not enabled on this relay",
         ));
     }
-    if state.registry.tunnel_count(&identity.account) >= state.max_tunnels_per_user {
+    let gpu_tunnels = state
+        .gpu
+        .as_ref()
+        .map_or(0, |gpu| gpu.registry.tunnel_count(&identity.sub));
+    if state.registry.tunnel_count(&identity.account) + gpu_tunnels >= state.max_tunnels_per_user {
         tracing::warn!(
             user = %identity.account,
             %peer,

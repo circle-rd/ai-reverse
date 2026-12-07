@@ -155,6 +155,16 @@ impl Config {
             ));
         }
 
+        let gpu_scope = env
+            .optional("RELAY_GPU_SCOPE")?
+            .unwrap_or_else(|| DEFAULT_GPU_SCOPE.to_owned());
+        if gpu_scope.is_empty() || !gpu_scope.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
+            return Err(ConfigError::invalid(
+                "RELAY_GPU_SCOPE",
+                "expected one or more scope tokens",
+            ));
+        }
+
         let management_key = match env.secret("RELAY_LITELLM_API_KEY")? {
             Some(key) => (key, false),
             None => (env.required_secret("RELAY_LITELLM_MASTER_KEY")?, true),
@@ -172,9 +182,7 @@ impl Config {
             auth_issuer: parse_https_url("RELAY_AUTH_ISSUER", &env.required("RELAY_AUTH_ISSUER")?)?,
             auth_audience,
             auth_scope,
-            gpu_scope: env
-                .optional("RELAY_GPU_SCOPE")?
-                .unwrap_or_else(|| DEFAULT_GPU_SCOPE.to_owned()),
+            gpu_scope,
             gpu: gpu_config(env)?,
             litellm_provider: provider(env)?,
             models_poll,
@@ -347,6 +355,7 @@ fn parse_https_url(key: &str, raw: &str) -> Result<String, ConfigError> {
     if !acceptable
         || url.host_str().is_none()
         || !url.username().is_empty()
+        || url.password().is_some()
         || url.query().is_some()
     {
         return Err(ConfigError::invalid(

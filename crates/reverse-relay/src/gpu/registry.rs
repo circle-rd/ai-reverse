@@ -264,6 +264,17 @@ impl GpuRegistry {
         })
     }
 
+    /// Tunnels held by one account across every GPU pool.
+    #[must_use]
+    pub fn tunnel_count(&self, owner_sub: &str) -> usize {
+        self.lock()
+            .teams
+            .values()
+            .flat_map(|nodes| nodes.iter())
+            .filter(|node| node.owner_sub == owner_sub)
+            .count()
+    }
+
     /// The current price of the pool, when the owner set one.
     #[must_use]
     pub fn price(&self, team_slug: &str) -> Option<String> {

@@ -65,7 +65,9 @@ impl TunnelHandler for AgentHandler {
 /// through it again whenever the refresh token stops working.
 pub async fn run(config: Arc<Config>, state: Arc<AgentState>, shutdown: watch::Receiver<bool>) {
     let node = Arc::new(config.node());
-    run_with(node, Arc::new(AgentHandler { state }), shutdown).await;
+    if let Err(error) = run_with(node, Arc::new(AgentHandler { state }), shutdown).await {
+        tracing::error!(%error, "tunnel.start_failed");
+    }
 }
 
 /// The same loop for any node surface: used by the GPU node, whose handler is
@@ -74,47 +76,39 @@ pub async fn run_with<H: TunnelHandler>(
     config: Arc<NodeConfig>,
     handler: Arc<H>,
     mut shutdown: watch::Receiver<bool>,
-) {
+) -> Result<(), TunnelError> {
     let tls = if config.relay.scheme() == &http::uri::Scheme::HTTPS {
-        match tls::connector() {
-            Ok(connector) => Some(connector),
-            Err(error) => {
-                tracing::error!(%error, "tls.setup_failed");
-                return;
-            }
-        }
+        Some(
+            tls::connector()
+                .map_err(|error| TunnelError::Startup(format!("tls setup failed: {error}")))?,
+        )
     } else {
         None
     };
-    let mut session = match auth::Session::from_settings(&config.auth) {
-        Ok(session) => session,
-        Err(error) => {
-            tracing::error!(%error, "auth.setup_failed");
-            return;
-        }
-    };
+    let mut session = auth::Session::from_settings(&config.auth)
+        .map_err(|error| TunnelError::Startup(format!("auth setup failed: {error}")))?;
     session.load();
 
     let mut delay = config.reconnect_min;
     loop {
         if session.agent_id().is_none() && !session.enroll(&mut shutdown).await {
-            return;
+            return Ok(());
         }
         let started = Instant::now();
         match attempt(&config, tls.as_ref(), &mut session, &handler, &mut shutdown).await {
-            Attempt::Stopped => return,
+            Attempt::Stopped => return Ok(()),
             Attempt::Forgotten => continue,
             Attempt::Failed => {}
         }
         if *shutdown.borrow() {
-            return;
+            return Ok(());
         }
         if started.elapsed() >= STABLE_AFTER {
             delay = config.reconnect_min;
         }
         tokio::select! {
             () = tokio::time::sleep(delay) => {}
-            () = triggered(&mut shutdown) => return,
+            () = triggered(&mut shutdown) => return Ok(()),
         }
         delay = (delay * 2).min(config.reconnect_max);
     }
@@ -288,7 +282,10 @@ async fn serve<H: TunnelHandler>(
         result = connection.as_mut() => result.map_err(TunnelError::Serve),
         () = triggered(&mut shutdown) => {
             connection.as_mut().graceful_shutdown();
-            connection.await.map_err(TunnelError::Serve)
+            match tokio::time::timeout(Duration::from_secs(5), connection.as_mut()).await {
+                Ok(result) => result.map_err(TunnelError::Serve),
+                Err(_) => Ok(()),
+            }
         }
     }
 }

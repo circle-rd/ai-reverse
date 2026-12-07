@@ -62,6 +62,8 @@ pub struct JobLimits {
     pub max_jobs: u32,
     /// Hard timeout ceiling.
     pub max_timeout: Duration,
+    /// Largest GPU count one job may request.
+    pub max_gpus: u32,
 }
 
 struct JobHandle {
@@ -113,7 +115,7 @@ impl JobManager {
     ) -> Result<mpsc::Receiver<GpuEvent>, JobRejection> {
         request.validate(
             self.limits.max_code_bytes,
-            self.limits.max_jobs,
+            self.limits.max_gpus,
             self.limits.max_timeout.as_secs(),
             available,
         )?;
@@ -290,7 +292,7 @@ mod tests {
     fn request() -> GpuJobRequest {
         GpuJobRequest {
             code: "return 1".to_owned(),
-            args: "W10".to_owned(),
+            args: "W1tdLHt9XQ".to_owned(),
             gpus: 1,
             timeout_secs: 30,
             lease_id: "lease-1".to_owned(),
@@ -303,6 +305,7 @@ mod tests {
             max_code_bytes: 1024,
             max_jobs,
             max_timeout: Duration::from_secs(60),
+            max_gpus: 2,
         }
     }
 

@@ -127,6 +127,7 @@ impl Relay {
                 billing_tick: gpu_config.billing_tick,
                 lease_cap: gpu_config.lease_cap,
                 max_job_bytes: gpu_config.max_job_bytes,
+                body_timeout: config.idle_timeout,
                 topup_url: gpu_config.topup_url.clone(),
             })),
             _ => None,

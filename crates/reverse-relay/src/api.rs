@@ -46,7 +46,9 @@ pub async fn handle(
     if method == Method::GET && path == "/healthz" {
         return Ok(Response::new(full("ok")));
     }
-    if path.starts_with(reverse_core::wire::GPU_API_PREFIX) {
+    if path == reverse_core::wire::GPU_API_PREFIX
+        || path.starts_with(&format!("{}/", reverse_core::wire::GPU_API_PREFIX))
+    {
         return match &state.gpu {
             Some(gpu) => match gpu_handle(request, gpu.clone()).await {
                 Some(result) => result,

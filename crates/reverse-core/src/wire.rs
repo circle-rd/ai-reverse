@@ -360,6 +360,9 @@ pub enum GpuRequestError {
     /// The lease id is missing or malformed.
     #[error("leaseId must be 1 to 128 ASCII alphanumerics, '-' or '_'")]
     BadLeaseId,
+    /// The decoded arguments are not the `(positional, keyword)` pair.
+    #[error("args must decode to a JSON [positional, keyword] pair")]
+    BadArgsShape,
     /// `gpus` exceeded the pool ceiling.
     #[error("gpus exceeded {0}")]
     TooManyGpus(u32),
@@ -411,12 +414,25 @@ impl GpuJobRequest {
                 .gpu_indexes
                 .iter()
                 .any(|index| !available.contains(index))
+            || self
+                .gpu_indexes
+                .iter()
+                .enumerate()
+                .any(|(offset, index)| self.gpu_indexes[..offset].contains(index))
         {
             return Err(GpuRequestError::BadIndexes(self.gpu_indexes.len()));
         }
         let args = self.decode_args()?;
         if args.len() > GPU_MAX_ARGS_BYTES {
             return Err(GpuRequestError::ArgsTooLarge(GPU_MAX_ARGS_BYTES));
+        }
+        let shape: serde_json::Value =
+            serde_json::from_slice(&args).map_err(|_| GpuRequestError::BadArgsShape)?;
+        let valid = shape
+            .as_array()
+            .is_some_and(|pair| pair.len() == 2 && pair[0].is_array() && pair[1].is_object());
+        if !valid {
+            return Err(GpuRequestError::BadArgsShape);
         }
         Ok(())
     }
@@ -663,13 +679,13 @@ mod tests {
     fn a_gpu_job_request_validates_limits_and_indexes() {
         let job = GpuJobRequest {
             code: "return 1".to_owned(),
-            args: URL_SAFE_NO_PAD.encode(b"[]"),
+            args: URL_SAFE_NO_PAD.encode(b"[[],{}]"),
             gpus: 1,
             timeout_secs: 30,
             lease_id: "lease".to_owned(),
             gpu_indexes: vec![0],
         };
-        assert_eq!(job.decode_args().unwrap(), b"[]");
+        assert_eq!(job.decode_args().unwrap(), b"[[],{}]");
         assert_eq!(job.validate(1024, 2, 60, &[0, 1]), Ok(()));
         assert_eq!(
             job.validate(1024, 2, 60, &[1]),

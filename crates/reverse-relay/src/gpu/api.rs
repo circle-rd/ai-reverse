@@ -49,6 +49,8 @@ pub struct GpuApiState {
     pub lease_cap: Duration,
     /// Largest public job body.
     pub max_job_bytes: usize,
+    /// Idle bound on reading the public job body.
+    pub body_timeout: Duration,
     /// Top-up page, included in a 402 answer.
     pub topup_url: Option<String>,
 }
@@ -92,12 +94,14 @@ async fn submit(
             return unauthorized();
         }
     };
-    let body = match Limited::new(request.into_body(), state.max_job_bytes)
-        .collect()
-        .await
+    let body = match tokio::time::timeout(
+        state.body_timeout,
+        Limited::new(request.into_body(), state.max_job_bytes).collect(),
+    )
+    .await
     {
-        Ok(collected) => collected.to_bytes(),
-        Err(_) => {
+        Ok(Ok(collected)) => collected.to_bytes(),
+        Ok(Err(_)) | Err(_) => {
             return error_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "job_too_large",

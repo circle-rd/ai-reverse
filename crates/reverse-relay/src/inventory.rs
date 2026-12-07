@@ -127,6 +127,7 @@ fn settings_of(
     let mut gpu_settings = Vec::new();
     for entry in answer.gpu_settings {
         if !reverse_core::wire::valid_pool_slug(&entry.team_slug)
+            || entry.max_gpus == 0
             || gpu_settings
                 .iter()
                 .any(|seen: &GpuSettings| seen.team_slug == entry.team_slug)
