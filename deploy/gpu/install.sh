@@ -68,8 +68,12 @@ fi
 [ "$(id -u)" -ne 0 ] || die "run as your own user, not as root"
 [ -x "$BINARY" ] || die "binary not found: $BINARY (build with cargo build --release --locked -p reverse-gpu)"
 command -v podman >/dev/null 2>&1 || die "rootless Podman is required"
-[ "$(podman info --format '{{.Host.Security.rootless}}' 2>/dev/null)" = "true" ] || \
-    die "podman does not report itself rootless for this user"
+podman_info="$(podman info --format json)"
+compact="$(printf '%s' "$podman_info" | tr -d ' \n')"
+case "$compact" in
+    *'"rootless":true'*) ;;
+    *) die "podman does not report itself rootless for this user" ;;
+esac
 
 run() {
     if [ "$DRY_RUN" -eq 1 ]; then

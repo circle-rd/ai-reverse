@@ -621,13 +621,12 @@ mod tests {
         pairs.extend([
             ("RELAY_GPU_CLIENT_ID", "reverse-relay"),
             ("RELAY_GPU_CLIENT_SECRET", "secret"),
-            ("RELAY_INVENTORY_URL", "http://127.0.0.1:9001"),
-            ("RELAY_INVENTORY_SECRET", "secret"),
         ]);
         assert!(load(&pairs).is_err());
         pairs.extend([
             ("RELAY_INVENTORY_URL", "http://127.0.0.1:9001"),
             ("RELAY_INVENTORY_SECRET", "secret"),
+            ("RELAY_INVENTORY_RELAY_ID", "relay-eu-1"),
         ]);
         assert!(load(&pairs).is_ok());
     }
@@ -641,6 +640,7 @@ mod tests {
             ("RELAY_GPU_CLIENT_SECRET", "secret"),
             ("RELAY_INVENTORY_URL", "http://127.0.0.1:9001"),
             ("RELAY_INVENTORY_SECRET", "secret"),
+            ("RELAY_INVENTORY_RELAY_ID", "relay-eu-1"),
         ]);
         let cfg = load(&pairs).unwrap();
         let gpu = cfg.gpu.unwrap();
