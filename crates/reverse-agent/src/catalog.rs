@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use reqwest::{Client, StatusCode, Url, redirect};
 use reverse_core::ids::ModelName;
 use reverse_core::secret::SecretString;
-use reverse_core::wire::{AuthorSafetyClaim, ModelMetadata, ModelTag};
+use reverse_core::wire::{ModelMetadata, ModelTag};
 use serde::Deserialize;
 
 use crate::config::Config;
@@ -283,27 +283,37 @@ async fn read_bounded(
 fn metadata_from(source: &Metadata) -> ModelMetadata {
     ModelMetadata {
         tags: tags_from(source),
-        author_safety_claim: safety_claim_from(&source.tags),
+        uncensored: Some(uncensored_in_tags(&source.tags)),
         ..ModelMetadata::default()
     }
 }
 
-fn safety_claim_from(tags: &[String]) -> Option<AuthorSafetyClaim> {
-    let mut uncensored = false;
-    let mut abliterated = false;
-    for tag in tags {
-        match tag.trim().to_ascii_lowercase().replace('_', "-").as_str() {
-            "uncensored" => uncensored = true,
-            "abliterated" => abliterated = true,
-            _ => {}
-        }
-    }
-    match (uncensored, abliterated) {
-        (true, true) => Some(AuthorSafetyClaim::UncensoredAndAbliterated),
-        (true, false) => Some(AuthorSafetyClaim::Uncensored),
-        (false, true) => Some(AuthorSafetyClaim::Abliterated),
-        (false, false) => None,
-    }
+/// Substrings that mark a model as uncensored once a tag is normalised to bare lowercase
+/// alphanumerics. Matches e.g. `Uncensored`, `UNFILTERED`, `abliteration`, `anti-refuse`-style
+/// compounds like `no-refusal-unfiltered`, because the whole tag is reduced to one token.
+const UNCENSORED_MARKERS: &[&str] = &[
+    "uncensored",
+    "abliterat",
+    "unfiltered",
+    "unredacted",
+    "derestricted",
+    "jailbreak",
+    "jailbroken",
+];
+
+/// Whether any hub tag advertises the model as uncensored, however the author cased,
+/// punctuated or extended the word.
+fn uncensored_in_tags(tags: &[String]) -> bool {
+    tags.iter().any(|tag| {
+        let normalized: String = tag
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+        UNCENSORED_MARKERS
+            .iter()
+            .any(|marker| normalized.contains(marker))
+    })
 }
 
 fn tags_from(metadata: &Metadata) -> Vec<ModelTag> {

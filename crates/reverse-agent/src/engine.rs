@@ -77,6 +77,10 @@ pub struct Memo {
     vllm_tokens: VecDeque<(Instant, f64)>,
     /// Whether a counter was read before; an empty window then means idle, not unread.
     vllm_seen: bool,
+    /// TEI `/info` is read once to keep its capacity and version in the live status.
+    tei_info_supported: Option<bool>,
+    tei_max_slots: Option<i32>,
+    tei_version: Option<String>,
 }
 
 impl Memo {
@@ -134,8 +138,9 @@ pub async fn read(upstream: &Upstream, memo: &mut Memo, operator_slots: Option<i
         .await
     {
         Ok((StatusCode::OK, text)) => {
-            reading.metrics_enabled = true;
-            apply_metrics(&mut reading, &parse_metrics(&text), memo, Instant::now());
+            let samples = parse_metrics(&text);
+            reading.metrics_enabled = !samples.is_empty();
+            apply_metrics(&mut reading, &samples, memo, Instant::now());
         }
         Ok((status, _)) => tracing::debug!(status = status.as_u16(), "engine.metrics_unavailable"),
         Err(error) => tracing::debug!(%error, "engine.metrics_failed"),
@@ -159,6 +164,34 @@ pub async fn read(upstream: &Upstream, memo: &mut Memo, operator_slots: Option<i
             },
             Ok(_) => memo.props_supported = Some(false),
             Err(error) => tracing::debug!(%error, "engine.props_failed"),
+        }
+    }
+
+    if reading.kind == EngineKind::Unknown && memo.props_supported == Some(false) {
+        if memo.tei_info_supported == Some(true) {
+            reading.max_slots = memo.tei_max_slots.unwrap_or(UNKNOWN);
+            memo.version.clone_from(&memo.tei_version);
+        } else if memo.tei_info_supported.is_none() {
+            match upstream
+                .get_text("/info", MAX_SMALL_BYTES, PROBE_BUDGET)
+                .await
+            {
+                Ok((StatusCode::OK, text)) => {
+                    match serde_json::from_str::<serde_json::Value>(&text) {
+                        Ok(info) if crate::servers::tei::is_info(&info) => {
+                            memo.tei_info_supported = Some(true);
+                            memo.tei_max_slots =
+                                crate::servers::tei::max_concurrent_requests(&info);
+                            memo.tei_version = crate::servers::tei::version(&info);
+                            reading.max_slots = memo.tei_max_slots.unwrap_or(UNKNOWN);
+                            memo.version.clone_from(&memo.tei_version);
+                        }
+                        _ => memo.tei_info_supported = Some(false),
+                    }
+                }
+                Ok(_) => memo.tei_info_supported = Some(false),
+                Err(error) => tracing::debug!(%error, "engine.tei_info_failed"),
+            }
         }
     }
 
@@ -209,6 +242,8 @@ fn apply_metrics(
         reading.running = count("llamacpp:requests_processing");
         reading.queued = count("llamacpp:requests_deferred");
         reading.tokens_per_second = rate("llamacpp:predicted_tokens_seconds");
+    } else if samples.keys().any(|name| name.starts_with("te_")) {
+        reading.queued = count("te_queue_size");
     }
 }
 
@@ -426,6 +461,46 @@ sglang:max_total_num_tokens{engine_type="unified",model_name="m",tp_rank="0"} 37
             Some("0.5.1")
         );
         assert_eq!(parse_version("{\"version\":\"1\\u0007\"}"), None);
+    }
+
+    #[tokio::test]
+    async fn tei_info_reports_capacity_and_version_without_claiming_generation_speed() {
+        let upstream = upstream_serving(&[
+            ("/metrics", 200, "te_queue_size 2\n"),
+            (
+                "/info",
+                200,
+                r#"{"served_model_name":"pplx-embed-v1-0.6b","model_type":{"embedding":{"pooling":"mean"}},"max_input_length":2048,"max_concurrent_requests":512,"version":"1.9.4"}"#,
+            ),
+        ])
+        .await;
+        let reading = read(&upstream, &mut Memo::default(), None).await;
+        assert_eq!(reading.kind, EngineKind::Unknown);
+        assert_eq!(reading.max_slots, 512);
+        assert_eq!(reading.queued, 2);
+        assert_eq!(reading.running, UNKNOWN);
+        assert_eq!(reading.tokens_per_second, UNKNOWN_F64);
+        assert_eq!(reading.version.as_deref(), Some("1.9.4"));
+        assert_eq!(reading.hint(), None);
+    }
+
+    #[tokio::test]
+    async fn tei_without_prometheus_samples_keeps_capacity_but_reports_metrics_disabled() {
+        let upstream = upstream_serving(&[
+            ("/metrics", 200, ""),
+            (
+                "/info",
+                200,
+                r#"{"served_model_name":"pplx-embed-v1-0.6b","model_type":{"embedding":{"pooling":"mean"}},"max_concurrent_requests":512,"version":"1.9.4"}"#,
+            ),
+        ])
+        .await;
+        let reading = read(&upstream, &mut Memo::default(), None).await;
+        assert!(!reading.metrics_enabled);
+        assert_eq!(reading.max_slots, 512);
+        assert_eq!(reading.running, UNKNOWN);
+        assert_eq!(reading.queued, UNKNOWN);
+        assert_eq!(reading.hint(), Some(EngineHint::MetricsDisabled));
     }
 
     #[tokio::test]

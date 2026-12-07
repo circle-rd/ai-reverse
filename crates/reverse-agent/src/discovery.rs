@@ -150,19 +150,28 @@ async fn resolve_pass(
             break;
         }
         match catalog {
-            Some(catalog) => match catalog.resolve(&name).await {
-                Some(metadata) => {
-                    fresh.insert(name, metadata);
-                }
-                None => {
-                    if !has_hints && unknown.insert(name.clone()) {
-                        tracing::warn!(
-                            model = %name,
-                            "models.tags_unknown; no engine or hub tag, declare AGENT_MODEL_TAGS to classify it"
-                        );
+            Some(catalog) => {
+                // The weights path the engine reports identifies the hub repository far
+                // better than the served name does.
+                let key = facts
+                    .get(&name)
+                    .and_then(|facts| facts.hub_id.as_deref())
+                    .and_then(|raw| ModelName::parse(raw).ok())
+                    .unwrap_or_else(|| name.clone());
+                match catalog.resolve(&key).await {
+                    Some(metadata) => {
+                        fresh.insert(name, metadata);
+                    }
+                    None => {
+                        if !has_hints && unknown.insert(name.clone()) {
+                            tracing::warn!(
+                                model = %name,
+                                "models.tags_unknown; no engine or hub tag, declare AGENT_MODEL_TAGS to classify it"
+                            );
+                        }
                     }
                 }
-            },
+            }
             None => {
                 if !has_hints && unknown.insert(name.clone()) {
                     tracing::debug!(model = %name, "models.tags_disabled");
@@ -177,6 +186,11 @@ async fn fetch(upstream: &Upstream) -> Result<EngineList, DiscoveryError> {
     let response = upstream
         .send(Method::GET, "/v1/models", HeaderMap::new(), empty())
         .await?;
+    if response.status() == http::StatusCode::NOT_FOUND {
+        return fetch_tei(upstream)
+            .await?
+            .ok_or(DiscoveryError::Status(http::StatusCode::NOT_FOUND));
+    }
     if !response.status().is_success() {
         return Err(DiscoveryError::Status(response.status()));
     }
@@ -197,6 +211,7 @@ async fn fetch(upstream: &Upstream) -> Result<EngineList, DiscoveryError> {
                     Facts {
                         tags,
                         context_length: None,
+                        hub_id: None,
                     },
                 );
             }
@@ -204,6 +219,33 @@ async fn fetch(upstream: &Upstream) -> Result<EngineList, DiscoveryError> {
         ids.push(model.id);
     }
     Ok(EngineList { ids, facts })
+}
+
+/// Falls back to TEI's server info endpoint when the OpenAI model-list route is absent.
+async fn fetch_tei(upstream: &Upstream) -> Result<Option<EngineList>, DiscoveryError> {
+    let (status, text) = upstream
+        .get_text("/info", servers::tei::MAX_INFO_BYTES, FETCH_TIMEOUT)
+        .await?;
+    if status == http::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if status != http::StatusCode::OK {
+        return Err(DiscoveryError::Status(status));
+    }
+    let info: serde_json::Value = serde_json::from_str(&text)?;
+    let Some(id) = servers::tei::model_name(&info) else {
+        return Ok(None);
+    };
+    let id = id.to_owned();
+    let mut facts = BTreeMap::new();
+    if let Ok(name) = ModelName::parse(&id) {
+        facts.insert(name, servers::tei::facts_from_info(&info));
+    }
+    tracing::info!(model = %id, "engine.tei_discovered");
+    Ok(Some(EngineList {
+        ids: vec![id],
+        facts,
+    }))
 }
 
 fn engine_hints(model: &EngineModel) -> Vec<ModelTag> {
@@ -348,7 +390,7 @@ fn assemble(
                     tags,
                     hub_owner: hub.and_then(|metadata| metadata.hub_owner.clone()),
                     hub_avatar_url: hub.and_then(|metadata| metadata.hub_avatar_url.clone()),
-                    author_safety_claim: hub.and_then(|metadata| metadata.author_safety_claim),
+                    uncensored: hub.and_then(|metadata| metadata.uncensored),
                     context_length: engine
                         .and_then(|facts| facts.context_length)
                         .or_else(|| hub.and_then(|metadata| metadata.context_length)),
@@ -362,10 +404,35 @@ fn assemble(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reverse_core::wire::AuthorSafetyClaim;
+    use crate::test_support::{Route, upstream_serving};
 
     fn model(name: &str) -> ModelName {
         ModelName::parse(name).unwrap()
+    }
+
+    #[tokio::test]
+    async fn discovery_falls_back_to_tei_info_when_openai_model_list_is_absent() {
+        let routes: &[Route] = &[(
+            "/info",
+            200,
+            r#"{"served_model_name":"pplx-embed-v1-0.6b","model_type":{"embedding":{"pooling":"mean"}},"max_input_length":2048}"#,
+        )];
+        let upstream = upstream_serving(routes).await;
+        let engine = fetch(&upstream).await.unwrap();
+        assert_eq!(engine.ids, ["pplx-embed-v1-0.6b"]);
+        let facts = &engine.facts[&model("pplx-embed-v1-0.6b")];
+        assert_eq!(facts.tags, vec![ModelTag::Embedding]);
+        assert_eq!(facts.context_length, Some(2048));
+    }
+
+    #[tokio::test]
+    async fn a_non_tei_info_response_does_not_mask_the_missing_model_list() {
+        let routes: &[Route] = &[("/info", 200, r#"{"model_id":"model"}"#)];
+        let upstream = upstream_serving(routes).await;
+        assert!(matches!(
+            fetch(&upstream).await,
+            Err(DiscoveryError::Status(http::StatusCode::NOT_FOUND))
+        ));
     }
 
     #[test]
@@ -408,7 +475,7 @@ mod tests {
                     tags: vec![ModelTag::Text],
                     hub_owner: Some("qwen".to_owned()),
                     hub_avatar_url: Some("https://huggingface.co/avatar.png".to_owned()),
-                    author_safety_claim: Some(AuthorSafetyClaim::Abliterated),
+                    uncensored: Some(true),
                     ..ModelMetadata::default()
                 },
             ),
@@ -433,10 +500,7 @@ mod tests {
             models[1].metadata.hub_avatar_url.as_deref(),
             Some("https://huggingface.co/avatar.png")
         );
-        assert_eq!(
-            models[1].metadata.author_safety_claim,
-            Some(AuthorSafetyClaim::Abliterated)
-        );
+        assert_eq!(models[1].metadata.uncensored, Some(true));
     }
 
     #[test]
@@ -446,6 +510,7 @@ mod tests {
             Facts {
                 tags: vec![ModelTag::Tools],
                 context_length: Some(131_072),
+                hub_id: None,
             },
         )]);
         let resolved = BTreeMap::from([(

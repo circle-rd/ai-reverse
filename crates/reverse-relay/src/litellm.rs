@@ -6,7 +6,7 @@ use reqwest::{Client, Method, RequestBuilder, Url, redirect};
 use reverse_core::ids::{ClientId, ModelName};
 use reverse_core::inventory::ModelSettings;
 use reverse_core::secret::SecretString;
-use reverse_core::wire::{AuthorSafetyClaim, HardwareInfo, ModelMetadata, ModelTag};
+use reverse_core::wire::{HardwareInfo, ModelMetadata, ModelTag};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
@@ -28,7 +28,7 @@ pub struct Managed {
     pub tags: Vec<String>,
     pub hub_owner: Option<String>,
     pub hub_avatar_url: Option<String>,
-    pub author_safety_claim: Option<AuthorSafetyClaim>,
+    pub uncensored: Option<bool>,
     /// Context window recorded in `model_info` as `max_input_tokens`.
     pub max_input_tokens: Option<u32>,
     /// Routing mode recorded in `model_info`.
@@ -113,7 +113,7 @@ fn managed_rows(list: ModelInfoList) -> Vec<Managed> {
                 tags: info.tags,
                 hub_owner: info.hub_owner,
                 hub_avatar_url: info.hub_avatar_url,
-                author_safety_claim: info.author_safety_claim,
+                uncensored: info.uncensored,
                 max_input_tokens: info.max_input_tokens,
                 mode: info.mode,
                 supports: Supports {
@@ -157,7 +157,7 @@ struct RowInfo {
     #[serde(default)]
     hub_avatar_url: Option<String>,
     #[serde(default)]
-    author_safety_claim: Option<AuthorSafetyClaim>,
+    uncensored: Option<bool>,
     #[serde(default)]
     max_input_tokens: Option<u32>,
     #[serde(default, deserialize_with = "null_to_false")]
@@ -232,7 +232,7 @@ struct NewModelInfo<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     hub_avatar_url: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    author_safety_claim: Option<AuthorSafetyClaim>,
+    uncensored: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_input_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -349,7 +349,7 @@ impl LiteLlm {
                 tags: metadata.tags.iter().map(|tag| tag.as_str()).collect(),
                 hub_owner: metadata.hub_owner.as_deref(),
                 hub_avatar_url: metadata.hub_avatar_url.as_deref(),
-                author_safety_claim: metadata.author_safety_claim,
+                uncensored: metadata.uncensored,
                 max_input_tokens: metadata.context_length,
                 hardware: (!public_hardware.is_empty()).then_some(&public_hardware),
                 reverse_settings: settings,
@@ -406,7 +406,7 @@ mod tests {
             tags: Vec::new(),
             hub_owner: None,
             hub_avatar_url: None,
-            author_safety_claim: None,
+            uncensored: None,
             max_input_tokens: Some(262_144),
             hardware: None,
             reverse_settings: None,

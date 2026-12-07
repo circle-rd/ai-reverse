@@ -80,7 +80,7 @@ async fn an_embedding_model_outside_the_engine_list_is_announced_and_tagged() {
         row["model_info"]["hub_avatar_url"],
         "https://cdn-avatars.huggingface.co/avatar.png"
     );
-    assert_eq!(row["model_info"]["author_safety_claim"], "abliterated");
+    assert_eq!(row["model_info"]["uncensored"], true);
 
     let llm = eventually("the tagged LLM deployment to be registered", || async {
         stack.litellm.row("u-tester/qwen3.8-27b")

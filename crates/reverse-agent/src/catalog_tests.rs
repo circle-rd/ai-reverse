@@ -67,23 +67,40 @@ fn tags_are_a_fallback_and_unknown_models_get_nothing() {
 }
 
 #[test]
-fn safety_claims_require_exact_hub_tags() {
-    assert_eq!(
-        safety_claim_from(&["UNCENSORED".to_owned(), "abliterated".to_owned()]),
-        Some(AuthorSafetyClaim::UncensoredAndAbliterated)
-    );
-    assert_eq!(
-        safety_claim_from(&["uncensored".to_owned()]),
-        Some(AuthorSafetyClaim::Uncensored)
-    );
-    assert_eq!(
-        safety_claim_from(&["abliterated".to_owned()]),
-        Some(AuthorSafetyClaim::Abliterated)
-    );
-    assert_eq!(
-        safety_claim_from(&["uncensored-model".to_owned(), "unfiltered".to_owned()]),
-        None
-    );
+fn uncensored_is_detected_from_hub_tag_variants() {
+    let yes = [
+        "uncensored",
+        "UNCENSORED",
+        "Uncensored",
+        "uncensored-model",
+        "my-uncensored-finetune",
+        "abliterated",
+        "abliteration",
+        "Abliterated",
+        "abliteration-v2",
+        "unfiltered",
+        "UNFILTERED",
+        "unredacted",
+        "derestricted",
+        "jailbreak",
+        "jailbroken",
+        "yolo-abliterated_v2",
+    ];
+    for tag in yes {
+        assert!(uncensored_in_tags(&[tag.to_owned()]), "{tag}");
+    }
+    let no = [
+        "",
+        "text-generation",
+        "absinthe",
+        "censoredness-extra",
+        "region:us",
+        "tool-calling",
+    ];
+    for tag in no {
+        assert!(!uncensored_in_tags(&[tag.to_owned()]), "{tag}");
+    }
+    assert!(!uncensored_in_tags(&[]));
 }
 
 #[test]
@@ -214,6 +231,7 @@ async fn a_known_model_is_resolved_once_and_cached() {
         tags: vec![ModelTag::Embedding],
         hub_owner: Some("perplexity-ai".to_owned()),
         hub_avatar_url: Some("https://127.0.0.1/avatar.png".to_owned()),
+        uncensored: Some(false),
         ..ModelMetadata::default()
     };
     assert_eq!(catalog.resolve(&name).await, Some(expected.clone()));

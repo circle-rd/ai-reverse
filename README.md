@@ -317,7 +317,7 @@ of the models in it.
 - **Push.** `POST` of `{ relayId, generatedAt, nodes[] }` (`generatedAt` is Unix
   milliseconds and never goes backwards). Each node has `nodeId` (the agent instance id),
   `ownerSub`, `ownerName` (`u-<username>`), `hardware`, `status` and `models[]`
-  (`{ name, tags, authorSafetyClaim?, contextLength? }`). A node absent from a snapshot is offline; on
+  (`{ name, tags, uncensored?, contextLength? }`). A node absent from a snapshot is offline; on
   shutdown the relay pushes one last snapshot with no node. No IP address or hostname is
   sent. The header `x-relay-signature: t=<unix seconds>,v1=<hex>` is the HMAC-SHA256 of
   `<t>.<body>` with the shared secret; the receiver checks it in constant time and refuses
@@ -359,14 +359,19 @@ downstream consumers (LiteLLM, dashboards, SDKs) use to classify it.
   The engine is recognised by the endpoint it answers, once per announced set of
   ids; nothing is inferred from a name:
 
-  | Engine | Endpoint | Tags read |
-  | --- | --- | --- |
-  | Ollama | `GET /api/tags`, then `POST /api/show` per model | the `capabilities` list: `completion` → `text`, `tools`, `vision`, `embedding`, `audio` → `speech`, … |
-  | SGLang | `GET /model_info`, or `/get_model_info` | `is_generation` → `text` or `embedding`; `has_image_understanding` → `vision`; `has_audio_understanding` → `speech` |
-  | llama.cpp | `GET /props` | `modalities` (`vision`, `audio`, `video`); a `chat_template` → `text`; `chat_template_caps.supports_tools` → `tools` |
-  | vLLM | none | nothing: the hub or the override decides |
+  | Engine | Endpoint | Tags read | Hub lookup key |
+  | --- | --- | --- | --- |
+  | Ollama | `GET /api/tags`, then `POST /api/show` per model | the `capabilities` list: `completion` → `text`, `tools`, `vision`, `embedding`, `audio` → `speech`, … | announced id |
+  | SGLang | `GET /model_info`, or `/get_model_info` | `is_generation` → `text` or `embedding`; `has_image_understanding` → `vision`; `has_audio_understanding` → `speech` | `model_path` |
+  | llama.cpp | `GET /props` | `modalities` (`vision`, `audio`, `video`); a `chat_template` → `text`; `chat_template_caps.supports_tools` → `tools` | `model_path` |
+  | vLLM | none | nothing: the hub or the override decides | per-model `root` in `/v1/models` |
+  | TEI | `GET /info` (also used when `/v1/models` is absent) | `model_type.embedding` → `embedding`; `model_type.reranker` → `rerank`; `max_input_length` → context window | `model_id` |
 
-  The engine facts describe the one model SGLang or llama.cpp serves, so they apply
+  The hub lookup uses the engine-reported model path (`namespace/repo`, with any
+  file extension, `:revision` suffix or `models--ns--repo` cache layout
+  normalised away) when available, and falls back to the announced id otherwise.
+
+  The engine facts describe the one model SGLang, llama.cpp or TEI serves, so they apply
   to every id it announces. Typical hub mappings are `feature-extraction` →
   `embedding`, `text-generation` → `text`, `image-text-to-text` → `text` +
   `vision`, `text-to-image` → `image`, `automatic-speech-recognition` →
@@ -381,10 +386,15 @@ downstream consumers (LiteLLM, dashboards, SDKs) use to classify it.
   Hub domain or Hugging Face; avatar results are cached per namespace. The owner
   is the repository namespace, not necessarily the original model publisher or
   inference provider.
-- **Author safety claims.** Exact Hub tags `uncensored` and `abliterated` are
-  exposed as `model_info.author_safety_claim` (`uncensored`, `abliterated`, or
-  `uncensored-and-abliterated`). These are author-declared labels, not a safety
-  evaluation; absent tags remain unknown, and names are never used to guess.
+- **Uncensored flag.** Hub tags are scanned for uncensored-family markers
+  (`uncensored`, `abliterated`/`abliteration`, `unfiltered`, `unredacted`,
+  `derestricted`, `jailbreak(ed)`), case-insensitively and ignoring separators,
+  so `UNFILTERED-model` and `abliteration-v2` both match. A match sets
+  `uncensored: true` in `model_info` and the relay inventory; a hub response
+  without a marker sets `false`; no hub answer leaves the flag unknown. This is
+  an author-declared signal, not a safety evaluation; names of the served model
+  are never used, only Hub tags of the repository the engine reports via its
+  model path (vLLM `root`, SGLang/llama.cpp/TEI `model_path`/`model_id`).
 - **Override.** `AGENT_MODEL_TAGS` is optional. When set for a model it replaces
   every detected tag of that model, for ids the engine and hub do not classify, or
   to correct a fact the server does not report:
@@ -397,8 +407,8 @@ downstream consumers (LiteLLM, dashboards, SDKs) use to classify it.
 - A model with no source, no engine endpoint and no override carries **no** tags;
   the agent logs `models.tags_unknown` instead of guessing.
 - The relay publishes tags in `model_info.tags`, owner data in
-  `model_info.hub_owner` and `model_info.hub_avatar_url`, and author claims in
-  `model_info.author_safety_claim`. It maps capability tags to LiteLLM fields:
+  `model_info.hub_owner` and `model_info.hub_avatar_url`, and the uncensored flag
+  in `model_info.uncensored`. It maps capability tags to LiteLLM fields:
   `tools` → `supports_function_calling`, `vision` → `supports_vision`, `video` →
   `supports_video_input`, `speech` → `supports_audio_input` +
   `supports_audio_output`, and `embedding` → `model_info.mode = "embedding"`. A
@@ -437,15 +447,18 @@ downstream consumers (LiteLLM, dashboards, SDKs) use to classify it.
   waiting for the next poll; a relay that gets `404` falls back to polling
   `/_agent/models` and `/_agent/status`.
   Each model carries the context window its engine reports (vLLM `max_model_len`,
-  llama.cpp `n_ctx`, SGLang `context_length`, Ollama `*.context_length`) and the
-  relay publishes it to LiteLLM as `max_input_tokens`.
-  - **Engine metrics.** The engine family is recognised from its Prometheus
-    metrics (`sglang:`, `vllm:`, `llamacpp:`). Start the engine with its metrics
-    option (`--enable-metrics` for SGLang, `--metrics` for llama.cpp) or the
-    status carries `hint: "metrics-disabled"`. llama.cpp reports its slot count
-    through `/props`; SGLang and vLLM do not expose their capacity, so set
-    `AGENT_MAX_SLOTS` or the status carries `hint: "capacity-not-exposed"`.
-    Without engine metrics the load falls back to the requests crossing the agent.
+  llama.cpp `n_ctx`, SGLang `context_length`, Ollama `*.context_length`, TEI
+  `max_input_length`) and the relay publishes it to LiteLLM as `max_input_tokens`.
+  - **Engine metrics.** The family is recognised from its Prometheus metrics
+    (`sglang:`, `vllm:`, `llamacpp:`); TEI is recognised from `/info`. Start the
+    engine with its metrics option (`--enable-metrics` for SGLang, `--metrics` for
+    llama.cpp) or the status carries `hint: "metrics-disabled"`. llama.cpp reports
+    its slot count through `/props`; TEI reports maximum concurrent requests through
+    `/info.max_concurrent_requests`; SGLang and vLLM do not expose their capacity,
+    so set `AGENT_MAX_SLOTS` or the status carries `hint: "capacity-not-exposed"`.
+    TEI's `te_queue_size` is used when exported; embedding throughput is not a
+    generated-token rate and is left unknown. Without engine metrics, load falls
+    back to the requests crossing the agent.
   - **GPU figures** come from `nvtop -s` (NVIDIA on x86 and ARM, AMD, Intel), run by
     the agent with an empty environment. It uses the first `nvtop` on its `PATH`: an
     agent installed natively uses the host's, and the container image uses the 3.4.0 it

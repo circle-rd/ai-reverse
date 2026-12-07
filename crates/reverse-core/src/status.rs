@@ -83,11 +83,11 @@ pub struct EngineStatus {
     pub version: Option<String>,
     /// Whether the last poll of the engine succeeded.
     pub available: bool,
-    /// Whether the engine exposes a metrics endpoint.
+    /// Whether the metrics endpoint returned at least one valid sample on the last poll.
     pub metrics_enabled: bool,
     /// Concurrent requests the engine accepts, or [`UNKNOWN`].
     pub max_slots: i32,
-    /// Requests the engine is running, or [`UNKNOWN`].
+    /// Running requests reported by the engine, falling back to requests crossing the agent.
     pub running_requests: i32,
     /// Requests the engine holds in its queue, or [`UNKNOWN`].
     pub queued_requests: i32,

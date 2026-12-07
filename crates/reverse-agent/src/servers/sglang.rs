@@ -7,6 +7,23 @@ use tokio::time::Instant;
 use super::{Answer, Facts, ask, context_of, finish, flag};
 use crate::upstream::Upstream;
 
+/// Only the model path, for servers that expose it next to an Ollama-compatible API.
+pub(super) async fn hub_id(upstream: &Upstream, deadline: Instant) -> Option<String> {
+    for path in ["/model_info", "/get_model_info"] {
+        match ask(upstream, path, None, deadline).await {
+            Some(Answer::Json(value)) => {
+                return value
+                    .get("model_path")
+                    .and_then(Value::as_str)
+                    .and_then(crate::hub_id::hub_id);
+            }
+            Some(Answer::Absent) => continue,
+            None => return None,
+        }
+    }
+    None
+}
+
 pub(super) async fn facts(upstream: &Upstream, deadline: Instant) -> Option<Facts> {
     let value = match ask(upstream, "/model_info", None, deadline).await? {
         Answer::Json(value) => value,
@@ -20,6 +37,10 @@ pub(super) async fn facts(upstream: &Upstream, deadline: Instant) -> Option<Fact
         context_length: ["context_length", "max_model_len", "max_context_length"]
             .iter()
             .find_map(|key| value.get(*key).and_then(context_of)),
+        hub_id: value
+            .get("model_path")
+            .and_then(Value::as_str)
+            .and_then(crate::hub_id::hub_id),
     })
 }
 
