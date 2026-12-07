@@ -375,6 +375,11 @@ async fn billing(plan: BillingPlan, mut stopped: mpsc::Receiver<()>) {
                 if debit(&plan, next, amount).await {
                     carry = 0.0;
                     billed_secs = next;
+                } else {
+                    // The wallet can no longer pay: stop the job instead of
+                    // letting an unpaid consumer keep the GPU.
+                    tracing::warn!(lease = %plan.lease_id, "gpu.debit_failed_cancel");
+                    break false;
                 }
             }
             message = stopped.recv() => break message.is_some(),

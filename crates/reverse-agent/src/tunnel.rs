@@ -46,6 +46,13 @@ pub type HandlerFuture =
 pub trait TunnelHandler: Send + Sync + 'static {
     /// Routes one request received through the tunnel.
     fn handle(&self, request: Request<Incoming>) -> HandlerFuture;
+
+    /// Called when the tunnel ends, before reconnecting or returning. GPU
+    /// nodes use it to stop sandboxes the relay can no longer bill, track or
+    /// cancel; proxies that hold no local state keep the no-op default.
+    fn on_disconnect(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
 }
 
 struct AgentHandler {
@@ -95,7 +102,9 @@ pub async fn run_with<H: TunnelHandler>(
             return Ok(());
         }
         let started = Instant::now();
-        match attempt(&config, tls.as_ref(), &mut session, &handler, &mut shutdown).await {
+        let outcome = attempt(&config, tls.as_ref(), &mut session, &handler, &mut shutdown).await;
+        handler.on_disconnect().await;
+        match outcome {
             Attempt::Stopped => return Ok(()),
             Attempt::Forgotten => continue,
             Attempt::Failed => {}

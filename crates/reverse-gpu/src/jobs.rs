@@ -51,6 +51,13 @@ pub trait JobRuntime: Send + Sync + 'static {
         events: mpsc::Sender<GpuEvent>,
         cancel: watch::Receiver<bool>,
     ) -> Pin<Box<dyn Future<Output = Result<(), RuntimeError>> + Send>>;
+
+    /// Best-effort teardown for the paths where `run` no longer owns the
+    /// sandbox (a dropped timeout future). The default does nothing.
+    fn reap(&self, lease_id: &str) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let _ = lease_id;
+        Box::pin(async {})
+    }
 }
 
 /// Admission limits enforced before a container starts.
@@ -177,17 +184,16 @@ impl JobManager {
     pub async fn cancel_and_wait(&self, lease_id: &str, wait: Duration) -> CancelOutcome {
         let done = {
             let running = self.running.lock().await;
-            match running.get(lease_id) {
-                Some(handle) => {
-                    let _ = handle.cancel.send(true);
-                    Some(handle.done.clone())
-                }
-                None => None,
-            }
+            running.get(lease_id).map(|handle| {
+                let done = handle.done.clone();
+                let _ = handle.cancel.send(true);
+                done
+            })
         };
         match done {
             Some(done) => {
-                if tokio::time::timeout(wait, done.notified()).await.is_ok() {
+                let waiter = done.notified();
+                if tokio::time::timeout(wait, waiter).await.is_ok() {
                     CancelOutcome::Done
                 } else {
                     CancelOutcome::TimedOut
@@ -195,6 +201,37 @@ impl JobManager {
             }
             None => CancelOutcome::Unknown,
         }
+    }
+
+    /// Cancels every running job and waits (bounded) for their sandboxes to
+    /// stop. Used when the tunnel drops: the relay can no longer bill, track
+    /// or cancel the jobs, so the GPUs must be released here.
+    pub async fn cancel_all(&self, wait: Duration) -> usize {
+        let handles: Vec<(watch::Sender<bool>, StdArc<Notify>)> = {
+            let mut running = self.running.lock().await;
+            running
+                .drain()
+                .map(|(_, handle)| (handle.cancel, handle.done))
+                .collect()
+        };
+        let count = handles.len();
+        if count == 0 {
+            return 0;
+        }
+        let waiters: Vec<_> = handles
+            .iter()
+            .map(|(_, done)| Box::pin(done.notified()))
+            .collect();
+        for (cancel, _) in &handles {
+            let _ = cancel.send(true);
+        }
+        let wait_all = async move {
+            for waiter in waiters {
+                let _ = waiter.await;
+            }
+        };
+        let _ = tokio::time::timeout(wait, wait_all).await;
+        count
     }
 }
 
@@ -222,6 +259,9 @@ async fn run_job(
             send(&events, sandbox_error()).await;
         }
         Err(_) => {
+            // Dropping the run future only kills the podman client; the
+            // sandbox itself would keep the GPU.
+            runtime.reap(&spec.lease_id).await;
             send(&events, timeout_error()).await;
         }
     }
@@ -234,7 +274,7 @@ async fn run_job(
     )
     .await;
     running.lock().await.remove(&spec.lease_id);
-    done.notify_waiters();
+    done.notify_one();
 }
 
 async fn send(events: &mpsc::Sender<GpuEvent>, event: GpuEvent) {
@@ -348,6 +388,37 @@ mod tests {
         assert!(matches!(events.first(), Some(GpuEvent::Started { .. })));
         assert!(matches!(events.last(), Some(GpuEvent::Done { .. })));
         assert!(events.iter().any(|e| matches!(e, GpuEvent::Stdout { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_job_is_reaped() {
+        struct NeverRuntime {
+            reaped: mpsc::UnboundedSender<String>,
+        }
+        impl JobRuntime for NeverRuntime {
+            fn run(
+                &self,
+                _spec: JobSpec,
+                _events: mpsc::Sender<GpuEvent>,
+                _cancel: watch::Receiver<bool>,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RuntimeError>> + Send>> {
+                Box::pin(std::future::pending())
+            }
+            fn reap(&self, lease_id: &str) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                let seen = self.reaped.clone();
+                let lease = lease_id.to_owned();
+                Box::pin(async move {
+                    let _ = seen.send(lease);
+                })
+            }
+        }
+        let (reaped_tx, mut reaped_rx) = mpsc::unbounded_channel();
+        let manager = JobManager::new(Arc::new(NeverRuntime { reaped: reaped_tx }), limits(1));
+        let mut request = request();
+        request.timeout_secs = 1;
+        let rx = manager.start(request, &[0]).await.expect("admit");
+        let _events = collect(rx).await;
+        assert_eq!(reaped_rx.recv().await.as_deref(), Some("lease-1"));
     }
 
     #[tokio::test]
