@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::status::AgentStatus;
-use crate::wire::{HardwareInfo, ModelTag};
+use crate::wire::{GpuDevice, HardwareInfo, ModelTag};
 
 /// Most parallel requests an owner may allow on one model.
 pub const MAX_SLOTS_LIMIT: u32 = 100_000;
@@ -134,6 +134,49 @@ pub struct ModelSettingsEntry {
 pub struct InventoryAnswer {
     /// The settings to apply.
     pub settings: Vec<ModelSettingsEntry>,
+    /// The GPU pool prices, one per team.
+    #[serde(default)]
+    pub gpu_settings: Vec<GpuSettings>,
+}
+
+/// What a team charges for its pool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuSettings {
+    /// Team slug; the pool is `gpu://<team-slug>`.
+    pub team_slug: String,
+    /// Dollars per GPU-hour, as the owner typed it.
+    pub price_usd_per_gpu_hour: Price,
+}
+
+/// One lease a GPU node is serving, as the inventory sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InventoryGpuLease {
+    /// Relay lease identifier.
+    pub lease_id: String,
+    /// Consumer the lease runs for.
+    pub owner_sub: String,
+    /// Devices held by the lease.
+    pub gpus: Vec<u32>,
+}
+
+/// One connected GPU node in the inventory snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InventoryGpuNode {
+    /// Node instance id.
+    pub node_id: String,
+    /// Owner of the device-flow credential.
+    pub owner_sub: String,
+    /// Team whose pool it joined.
+    pub team_slug: String,
+    /// Devices it offers.
+    pub gpus: Vec<GpuDevice>,
+    /// Concurrent jobs it accepts.
+    pub max_jobs: u32,
+    /// Leases it is running now.
+    pub leases: Vec<InventoryGpuLease>,
 }
 
 /// A model one node serves.
@@ -180,6 +223,9 @@ pub struct InventorySnapshot {
     pub generated_at: u64,
     /// Connected nodes.
     pub nodes: Vec<InventoryNode>,
+    /// Connected GPU nodes; absent (as `[]`) on a relay without GPU sharing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpu_nodes: Vec<InventoryGpuNode>,
 }
 
 #[cfg(test)]

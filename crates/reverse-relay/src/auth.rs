@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use http::{HeaderMap, header};
 use reverse_core::ids::{AgentId, ClientId};
-use reverse_core::wire::AGENT_ID_HEADER;
+use reverse_core::wire::{AGENT_ID_HEADER, TunnelKind};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -39,6 +39,12 @@ pub enum AuthError {
     /// The token lacks the required scope.
     #[error("missing scope")]
     MissingScope,
+    /// The token carries both node scopes, so the tunnel kind is ambiguous.
+    #[error("ambiguous tunnel scope")]
+    AmbiguousScope,
+    /// The token carries no `azp`, so it names no client.
+    #[error("token has no azp")]
+    MissingClient,
     /// The identity provider could not be reached or answered nonsense.
     #[error("identity provider failure: {0}")]
     Provider(String),
@@ -59,6 +65,17 @@ pub struct Identity {
     pub account: ClientId,
     /// Stable per-agent instance id.
     pub agent_id: AgentId,
+    /// What this tunnel serves.
+    pub kind: TunnelKind,
+}
+
+/// A verified consumer token, kept whole so auth-service can re-check it.
+#[derive(Debug, Clone)]
+pub struct Consumer {
+    /// Subject of the user.
+    pub sub: String,
+    /// OAuth client the token was issued to (the SDK).
+    pub client_id: String,
 }
 
 impl Identity {
@@ -76,6 +93,8 @@ struct Claims {
     preferred_username: Option<String>,
     #[serde(default)]
     scope: Option<String>,
+    #[serde(default)]
+    azp: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -126,6 +145,7 @@ pub struct AuthState {
     issuer: String,
     audience: String,
     scope: String,
+    gpu_scope: String,
     cache: Mutex<Cache>,
     refresh: tokio::sync::Mutex<()>,
 }
@@ -149,6 +169,7 @@ impl AuthState {
             issuer: config.auth_issuer.as_str().trim_end_matches('/').to_owned(),
             audience: config.auth_audience.clone(),
             scope: config.auth_scope.clone(),
+            gpu_scope: config.gpu_scope.clone(),
             cache: Mutex::new(Cache::default()),
             refresh: tokio::sync::Mutex::new(()),
         })
@@ -165,30 +186,59 @@ impl AuthState {
             ))?;
         let agent_id = AgentId::parse(agent_id)?;
 
-        let token_header = jsonwebtoken::decode_header(token)?;
-        let kid = token_header.kid.ok_or(AuthError::UnknownKey)?;
-        let algorithm = allowed_algorithm(token_header.alg)?;
-        let key = self.signing_key(&kid, algorithm).await?;
-
-        let mut validation = jsonwebtoken::Validation::new(algorithm);
-        validation.set_audience(&[self.audience.as_str()]);
-        validation.set_issuer(&[self.issuer.as_str()]);
-        validation.leeway = LEEWAY_SECS;
-        validation.validate_exp = true;
-        let claims = jsonwebtoken::decode::<Claims>(token, &key, &validation)
-            .map_err(|_| AuthError::InvalidToken)?
-            .claims;
-
+        let claims = self.verify(token).await?;
         let granted = claims.scope.as_deref().unwrap_or_default();
-        if !granted.split(' ').any(|scope| scope == self.scope) {
-            return Err(AuthError::MissingScope);
-        }
+        let models = has_scope(granted, &self.scope);
+        let gpu = has_scope(granted, &self.gpu_scope);
+        let kind = kind_of(models, gpu)?;
         let account = account_of(claims.preferred_username.as_deref())?;
         Ok(Identity {
             sub: claims.sub,
             account,
             agent_id,
+            kind,
         })
+    }
+
+    /// Validates a consumer token for the GPU API; the raw token is forwarded
+    /// to auth-service, which re-checks the grant.
+    pub async fn authenticate_consumer(
+        &self,
+        headers: &HeaderMap,
+        required_scope: &str,
+    ) -> Result<(Consumer, String), AuthError> {
+        let token = bearer(headers).ok_or(AuthError::MissingToken)?;
+        let claims = self.verify(token).await?;
+        let granted = claims.scope.as_deref().unwrap_or_default();
+        if !has_scope(granted, required_scope) {
+            return Err(AuthError::MissingScope);
+        }
+        let client_id = claims.azp.clone().ok_or(AuthError::MissingClient)?;
+        if client_id.is_empty() || client_id.len() > 128 {
+            return Err(AuthError::MissingClient);
+        }
+        Ok((
+            Consumer {
+                sub: claims.sub,
+                client_id,
+            },
+            token.to_owned(),
+        ))
+    }
+
+    async fn verify(&self, token: &str) -> Result<Claims, AuthError> {
+        let token_header = jsonwebtoken::decode_header(token)?;
+        let kid = token_header.kid.ok_or(AuthError::UnknownKey)?;
+        let algorithm = allowed_algorithm(token_header.alg)?;
+        let key = self.signing_key(&kid, algorithm).await?;
+        let mut validation = jsonwebtoken::Validation::new(algorithm);
+        validation.set_audience(&[self.audience.as_str()]);
+        validation.set_issuer(&[self.issuer.as_str()]);
+        validation.leeway = LEEWAY_SECS;
+        validation.validate_exp = true;
+        Ok(jsonwebtoken::decode::<Claims>(token, &key, &validation)
+            .map_err(|_| AuthError::InvalidToken)?
+            .claims)
     }
 
     async fn signing_key(
@@ -295,6 +345,19 @@ impl AuthState {
         tracing::debug!(count = keys.len(), "auth.keys_refreshed");
         Ok(keys)
     }
+}
+
+fn kind_of(models: bool, gpu: bool) -> Result<TunnelKind, AuthError> {
+    match (models, gpu) {
+        (true, false) => Ok(TunnelKind::Models),
+        (false, true) => Ok(TunnelKind::Gpu),
+        (true, true) => Err(AuthError::AmbiguousScope),
+        (false, false) => Err(AuthError::MissingScope),
+    }
+}
+
+fn has_scope(granted: &str, scope: &str) -> bool {
+    granted.split(' ').any(|token| token == scope)
 }
 
 fn account_of(preferred_username: Option<&str>) -> Result<ClientId, AuthError> {
@@ -423,6 +486,20 @@ mod tests {
     }
 
     #[test]
+    fn the_tunnel_kind_comes_from_exactly_one_node_scope() {
+        assert!(matches!(kind_of(true, false), Ok(TunnelKind::Models)));
+        assert!(matches!(kind_of(false, true), Ok(TunnelKind::Gpu)));
+        assert!(matches!(
+            kind_of(true, true),
+            Err(AuthError::AmbiguousScope)
+        ));
+        assert!(matches!(
+            kind_of(false, false),
+            Err(AuthError::MissingScope)
+        ));
+    }
+
+    #[test]
     fn the_account_is_the_lowercase_username_under_the_u_prefix() {
         assert_eq!(account_of(Some("Bmz")).unwrap().as_str(), "u-bmz");
     }
@@ -462,6 +539,7 @@ mod tests {
             issuer: "http://127.0.0.1:1".into(),
             audience: "http://relay.test".into(),
             scope: "tunnel:serve".into(),
+            gpu_scope: "gpu:serve".into(),
             cache: Mutex::new(Cache::default()),
             refresh: tokio::sync::Mutex::new(()),
         };

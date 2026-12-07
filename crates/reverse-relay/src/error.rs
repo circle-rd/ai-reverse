@@ -86,6 +86,9 @@ pub enum RelayError {
     /// The inventory client could not be built.
     #[error("cannot build the inventory client: {0}")]
     Inventory(#[source] reqwest::Error),
+    /// The GPU machine client could not be built.
+    #[error("cannot build the GPU machine client: {0}")]
+    Gpu(#[source] reqwest::Error),
 }
 
 /// An agent's tunnel could not be established or kept.
@@ -100,6 +103,12 @@ pub enum TunnelError {
     /// The HTTP/2 connection broke.
     #[error("tunnel connection failed: {0}")]
     Connection(#[source] hyper::Error),
+    /// A GPU node could not be described, attached or registered.
+    #[error("gpu node refused: {0}")]
+    Gpu(String),
+    /// A request could not be assembled.
+    #[error("invalid request: {0}")]
+    Build(#[from] http::Error),
 }
 
 /// Polling an agent's model list failed.

@@ -41,6 +41,51 @@ pub const GPU_CANCEL_SUFFIX: &str = "/cancel";
 /// Largest single NDJSON event line the node emits (and the relay accepts).
 pub const GPU_MAX_FRAME_BYTES: usize = 1024 * 1024;
 
+/// Public GPU API prefix on the relay's API listener.
+pub const GPU_API_PREFIX: &str = "/gpu/v1";
+/// `POST /gpu/v1/pools/{team-slug}/jobs`.
+pub const GPU_POOLS_ROUTE_PREFIX: &str = "/gpu/v1/pools/";
+/// Suffix of the submit route after the team slug.
+pub const GPU_JOBS_SUFFIX: &str = "/jobs";
+/// `DELETE /gpu/v1/jobs/{lease-id}`.
+pub const GPU_CANCEL_ROUTE_PREFIX: &str = "/gpu/v1/jobs/";
+
+/// What a tunnel serves, from the scope of the token that opened it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunnelKind {
+    /// Model proxy (`tunnel:serve`).
+    Models,
+    /// Team GPU pool (`gpu:serve`).
+    Gpu,
+}
+
+/// A team slug, the GPU pool locator grammar.
+#[must_use]
+pub fn valid_pool_slug(slug: &str) -> bool {
+    let mut bytes = slug.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    slug.len() <= 63
+        && (first.is_ascii_lowercase() || first.is_ascii_digit())
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The public form of a job request: the relay adds the lease and the devices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuJobSubmission {
+    /// Function source to execute.
+    pub code: String,
+    /// Base64 (URL-safe, unpadded) safe codec of `(args, kwargs)`.
+    pub args: String,
+    /// GPUs the job needs.
+    pub gpus: u32,
+    /// Requested wall-clock limit; the relay caps it and the node enforces it.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
 /// Authority used for requests sent through the tunnel; the connection already picks the peer.
 pub const TUNNEL_AUTHORITY: &str = "reverse-agent";
 
