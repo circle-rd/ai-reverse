@@ -12,6 +12,7 @@ use tokio::sync::watch;
 
 use crate::config::Config;
 use crate::credential::{self, Credential};
+use crate::node::AuthSettings;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
@@ -106,25 +107,32 @@ pub struct Session {
     credential: Option<Credential>,
     access: Option<SecretString>,
     endpoints: Option<Endpoints>,
+    label: String,
 }
 
 impl Session {
-    /// Builds a session from the configuration; the saved credential is loaded separately.
+    /// Builds a session from the agent configuration; the saved credential is loaded separately.
     pub fn new(config: &Config) -> Result<Self, reqwest::Error> {
+        Self::from_settings(&config.node().auth)
+    }
+
+    /// Builds a session from the settings a node binary supplies.
+    pub fn from_settings(settings: &AuthSettings) -> Result<Self, reqwest::Error> {
         let http = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self {
             http,
-            issuer: config.auth_issuer.origin(),
-            client_id: config.auth_client_id.clone(),
-            resource: config.auth_resource.origin(),
-            scope: config.auth_scope.clone(),
-            credential_file: config.credential_file.clone(),
+            issuer: settings.issuer.origin(),
+            client_id: settings.client_id.clone(),
+            resource: settings.resource.origin(),
+            scope: settings.scope.clone(),
+            credential_file: settings.credential_file.clone(),
             credential: None,
             access: None,
             endpoints: None,
+            label: settings.label.clone(),
         })
     }
 
@@ -260,8 +268,8 @@ impl Session {
             "auth.waiting_for_approval"
         );
         eprintln!(
-            "reverse-agent: to authorize this agent open {} and check that the code is {}",
-            verification, granted.user_code
+            "{}: to authorize this node open {} and check that the code is {}",
+            self.label, verification, granted.user_code
         );
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(granted.expires_in.max(1));

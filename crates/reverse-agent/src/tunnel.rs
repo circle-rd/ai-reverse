@@ -1,16 +1,20 @@
 //! Dials the relay and serves HTTP/2 on the upgraded connection.
 
+use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::{Method, Request, StatusCode, header};
+use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::Empty;
 use hyper::body::Incoming;
 use hyper::server::conn::http2;
 use hyper::service::service_fn;
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use reverse_core::body::ProxyBody;
 use reverse_core::ids::AgentId;
 use reverse_core::secret::SecretString;
 use reverse_core::shutdown::triggered;
@@ -24,6 +28,7 @@ use tokio_rustls::TlsConnector;
 use crate::auth;
 use crate::config::Config;
 use crate::error::TunnelError;
+use crate::node::NodeConfig;
 use crate::proxy::{AgentState, handle};
 use crate::tls;
 
@@ -32,51 +37,78 @@ const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONCURRENT_STREAMS: u32 = 256;
 
+/// What one HTTP/2 stream through the tunnel is served by.
+pub type HandlerFuture =
+    Pin<Box<dyn Future<Output = Result<Response<ProxyBody>, Infallible>> + Send>>;
+
+/// A node surface served through the tunnel. Implementations never fail: a
+/// request error becomes a response, so one bad request cannot end the tunnel.
+pub trait TunnelHandler: Send + Sync + 'static {
+    /// Routes one request received through the tunnel.
+    fn handle(&self, request: Request<Incoming>) -> HandlerFuture;
+}
+
+struct AgentHandler {
+    state: Arc<AgentState>,
+}
+
+impl TunnelHandler for AgentHandler {
+    fn handle(&self, request: Request<Incoming>) -> HandlerFuture {
+        let state = self.state.clone();
+        Box::pin(async move { handle(request, state).await })
+    }
+}
+
 /// Keeps a tunnel open until shutdown, reconnecting with exponential backoff.
 ///
 /// Without a saved credential the agent authorizes itself through the device flow, and runs
 /// through it again whenever the refresh token stops working.
-pub async fn run(config: Arc<Config>, state: Arc<AgentState>, mut shutdown: watch::Receiver<bool>) {
+pub async fn run(config: Arc<Config>, state: Arc<AgentState>, shutdown: watch::Receiver<bool>) {
+    let node = Arc::new(config.node());
+    if let Err(error) = run_with(node, Arc::new(AgentHandler { state }), shutdown).await {
+        tracing::error!(%error, "tunnel.start_failed");
+    }
+}
+
+/// The same loop for any node surface: used by the GPU node, whose handler is
+/// not the OpenAI proxy.
+pub async fn run_with<H: TunnelHandler>(
+    config: Arc<NodeConfig>,
+    handler: Arc<H>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), TunnelError> {
     let tls = if config.relay.scheme() == &http::uri::Scheme::HTTPS {
-        match tls::connector() {
-            Ok(connector) => Some(connector),
-            Err(error) => {
-                tracing::error!(%error, "tls.setup_failed");
-                return;
-            }
-        }
+        Some(
+            tls::connector()
+                .map_err(|error| TunnelError::Startup(format!("tls setup failed: {error}")))?,
+        )
     } else {
         None
     };
-    let mut session = match auth::Session::new(&config) {
-        Ok(session) => session,
-        Err(error) => {
-            tracing::error!(%error, "auth.setup_failed");
-            return;
-        }
-    };
+    let mut session = auth::Session::from_settings(&config.auth)
+        .map_err(|error| TunnelError::Startup(format!("auth setup failed: {error}")))?;
     session.load();
 
     let mut delay = config.reconnect_min;
     loop {
         if session.agent_id().is_none() && !session.enroll(&mut shutdown).await {
-            return;
+            return Ok(());
         }
         let started = Instant::now();
-        match attempt(&config, tls.as_ref(), &mut session, &state, &mut shutdown).await {
-            Attempt::Stopped => return,
+        match attempt(&config, tls.as_ref(), &mut session, &handler, &mut shutdown).await {
+            Attempt::Stopped => return Ok(()),
             Attempt::Forgotten => continue,
             Attempt::Failed => {}
         }
         if *shutdown.borrow() {
-            return;
+            return Ok(());
         }
         if started.elapsed() >= STABLE_AFTER {
             delay = config.reconnect_min;
         }
         tokio::select! {
             () = tokio::time::sleep(delay) => {}
-            () = triggered(&mut shutdown) => return,
+            () = triggered(&mut shutdown) => return Ok(()),
         }
         delay = (delay * 2).min(config.reconnect_max);
     }
@@ -92,11 +124,11 @@ enum Attempt {
     Failed,
 }
 
-async fn attempt(
-    config: &Config,
+async fn attempt<H: TunnelHandler>(
+    config: &NodeConfig,
     tls: Option<&TlsConnector>,
     session: &mut auth::Session,
-    state: &Arc<AgentState>,
+    handler: &Arc<H>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Attempt {
     let access = match session.access(shutdown).await {
@@ -122,7 +154,7 @@ async fn attempt(
                 agent_id = %agent_id,
                 "tunnel.connected"
             );
-            match serve(upgraded, state.clone(), shutdown.clone()).await {
+            match serve(upgraded, handler.clone(), shutdown.clone()).await {
                 Ok(()) => tracing::info!("tunnel.closed"),
                 Err(error) => tracing::warn!(%error, "tunnel.failed"),
             }
@@ -151,7 +183,7 @@ async fn bounded<T, E>(
 }
 
 async fn dial(
-    config: &Config,
+    config: &NodeConfig,
     tls: Option<&TlsConnector>,
     access: &SecretString,
     agent_id: &AgentId,
@@ -178,7 +210,7 @@ async fn dial(
 
 async fn upgrade<S>(
     stream: S,
-    config: &Config,
+    config: &NodeConfig,
     access: &SecretString,
     agent_id: &AgentId,
 ) -> Result<Upgraded, TunnelError>
@@ -228,14 +260,14 @@ where
         .map_err(TunnelError::Upgrade)
 }
 
-async fn serve(
+async fn serve<H: TunnelHandler>(
     upgraded: Upgraded,
-    state: Arc<AgentState>,
+    handler: Arc<H>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), TunnelError> {
     let service = service_fn(move |request: Request<Incoming>| {
-        let state = state.clone();
-        async move { handle(request, state).await }
+        let handler = handler.clone();
+        async move { handler.handle(request).await }
     });
     let connection = http2::Builder::new(TokioExecutor::new())
         .timer(TokioTimer::new())
@@ -250,7 +282,10 @@ async fn serve(
         result = connection.as_mut() => result.map_err(TunnelError::Serve),
         () = triggered(&mut shutdown) => {
             connection.as_mut().graceful_shutdown();
-            connection.await.map_err(TunnelError::Serve)
+            match tokio::time::timeout(Duration::from_secs(5), connection.as_mut()).await {
+                Ok(result) => result.map_err(TunnelError::Serve),
+                Err(_) => Ok(()),
+            }
         }
     }
 }

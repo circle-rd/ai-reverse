@@ -13,11 +13,12 @@ use hyper_util::rt::{TokioExecutor, TokioTimer};
 use reverse_core::body::{ProxyBody, empty};
 use reverse_core::forward::error_response;
 use reverse_core::shutdown::triggered;
-use reverse_core::wire::{TUNNEL_PATH, TUNNEL_PROTOCOL};
+use reverse_core::wire::{TUNNEL_PATH, TUNNEL_PROTOCOL, TunnelKind};
 use tokio::sync::{Semaphore, watch};
 
 use crate::auth::{AuthState, Identity};
 use crate::error::TunnelError;
+use crate::gpu::GpuRuntime;
 use crate::limiter::{Decision, FailureLimiter};
 use crate::registry::{NodeIdentity, Registry};
 use crate::watcher;
@@ -45,6 +46,8 @@ pub struct TunnelState {
     pub trust_forwarded_for: bool,
     /// Stops every tunnel on shutdown.
     pub shutdown: watch::Receiver<bool>,
+    /// GPU sharing state; `None` refuses GPU tunnels.
+    pub gpu: Option<Arc<GpuRuntime>>,
 }
 
 /// The caller's address, from the proxy header when a trusted proxy sits in front.
@@ -117,7 +120,18 @@ pub async fn handle(
         }
     };
     state.limiter.success(address);
-    if state.registry.tunnel_count(&identity.account) >= state.max_tunnels_per_user {
+    if identity.kind == TunnelKind::Gpu && state.gpu.is_none() {
+        return Ok(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gpu_disabled",
+            "GPU sharing is not enabled on this relay",
+        ));
+    }
+    let gpu_tunnels = state
+        .gpu
+        .as_ref()
+        .map_or(0, |gpu| gpu.registry.tunnel_count(&identity.sub));
+    if state.registry.tunnel_count(&identity.account) + gpu_tunnels >= state.max_tunnels_per_user {
         tracing::warn!(
             user = %identity.account,
             %peer,
@@ -145,12 +159,25 @@ pub async fn handle(
             "tunnel.accepted"
         );
         match on_upgrade.await {
-            Ok(upgraded) => match run_tunnel(upgraded, &identity, &state).await {
-                Ok(()) => tracing::info!(user = %identity.account, %peer, "tunnel.closed"),
-                Err(error) => {
-                    tracing::warn!(user = %identity.account, %peer, %error, "tunnel.failed");
+            Ok(upgraded) => {
+                let result = match identity.kind {
+                    TunnelKind::Models => run_tunnel(upgraded, &identity, &state).await,
+                    TunnelKind::Gpu => match &state.gpu {
+                        Some(gpu) => {
+                            crate::gpu::tunnel::run(upgraded, &identity, &state, gpu.clone()).await
+                        }
+                        None => Ok(()),
+                    },
+                };
+                match result {
+                    Ok(()) => {
+                        tracing::info!(user = %identity.account, %peer, kind = ?identity.kind, "tunnel.closed")
+                    }
+                    Err(error) => {
+                        tracing::warn!(user = %identity.account, %peer, %error, "tunnel.failed");
+                    }
                 }
-            },
+            }
             Err(error) => tracing::warn!(%peer, %error, "tunnel.upgrade_failed"),
         }
     });

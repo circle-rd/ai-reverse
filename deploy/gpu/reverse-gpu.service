@@ -1,0 +1,20 @@
+[Unit]
+Description=RAIVERSED GPU sharing node
+Documentation=https://github.com/circle-rd/ai-reverse
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/reverse-gpu/env
+ExecStart=@BIN_DIR@/reverse-gpu
+Restart=always
+RestartSec=5
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=false
+PrivateUsers=false
+LimitNOFILE=65536
+
+[Install]
+WantedBy=default.target

@@ -16,6 +16,7 @@ use reverse_core::secret::SecretString;
 use reverse_core::wire::TUNNEL_AUTHORITY;
 
 use crate::crypto::secrets_match;
+use crate::gpu::api::{GpuApiState, handle as gpu_handle};
 use crate::registry::{Registry, Route};
 
 /// Shared state of the API listener.
@@ -30,6 +31,8 @@ pub struct ApiState {
     pub idle_timeout: std::time::Duration,
     /// Largest request body accepted.
     pub max_request_bytes: usize,
+    /// The public GPU API; `None` refuses it.
+    pub gpu: Option<Arc<GpuApiState>>,
 }
 
 /// Routes `/{client_id}/v1/...` to a matching agent tunnel.
@@ -42,6 +45,25 @@ pub async fn handle(
 
     if method == Method::GET && path == "/healthz" {
         return Ok(Response::new(full("ok")));
+    }
+    if path == reverse_core::wire::GPU_API_PREFIX
+        || path.starts_with(&format!("{}/", reverse_core::wire::GPU_API_PREFIX))
+    {
+        return match &state.gpu {
+            Some(gpu) => match gpu_handle(request, gpu.clone()).await {
+                Some(result) => result,
+                None => Ok(reverse_core::forward::error_response(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "not found",
+                )),
+            },
+            None => Ok(reverse_core::forward::error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "gpu_disabled",
+                "GPU sharing is not enabled on this relay",
+            )),
+        };
     }
     let authorized = request
         .headers()
