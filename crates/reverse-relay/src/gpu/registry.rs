@@ -64,7 +64,7 @@ struct Inner {
     teams: HashMap<String, Vec<Node>>,
     settings: BTreeMap<String, PoolSettings>,
     active_by_user: HashMap<String, usize>,
-    queued: usize,
+    queued: HashMap<String, usize>,
 }
 
 /// Shared state of every GPU tunnel.
@@ -160,12 +160,20 @@ impl Drop for NodeGuard {
 }
 
 /// Counts the waiters queued for a pool, so the queue stays bounded.
-pub struct QueueSlot(Arc<GpuRegistry>);
+pub struct QueueSlot {
+    registry: Arc<GpuRegistry>,
+    team_slug: String,
+}
 
 impl Drop for QueueSlot {
     fn drop(&mut self) {
-        let mut inner = self.0.lock();
-        inner.queued = inner.queued.saturating_sub(1);
+        let mut inner = self.registry.lock();
+        if let Some(count) = inner.queued.get_mut(&self.team_slug) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                inner.queued.remove(&self.team_slug);
+            }
+        }
     }
 }
 
@@ -214,7 +222,13 @@ impl GpuRegistry {
         if let Some(old) = previous {
             tracing::info!(team = %team_slug, node_id = %node_id, "gpu.node_replaced");
             old.replaced.notify_one();
+            if let Ok(mut inner) = self.inner.lock() {
+                for lease in old.leases.values() {
+                    decrement(&mut inner, &lease.owner_sub);
+                }
+            }
         }
+        self.changed.notify_waiters();
         self.inventory_changed.notify_one();
         NodeGuard {
             registry: self.clone(),
@@ -269,13 +283,21 @@ impl GpuRegistry {
     }
 
     /// Takes a bounded place in the wait queue, or refuses when it is full.
-    pub fn queue(self: &Arc<Self>, limits: GpuLimits) -> Result<QueueSlot, AcquireError> {
+    pub fn queue(
+        self: &Arc<Self>,
+        team_slug: &str,
+        limits: GpuLimits,
+    ) -> Result<QueueSlot, AcquireError> {
         let mut inner = self.lock();
-        if inner.queued >= limits.max_queue {
+        let queued = inner.queued.get(team_slug).copied().unwrap_or(0);
+        if queued >= limits.max_queue {
             return Err(AcquireError::QueueFull);
         }
-        inner.queued += 1;
-        Ok(QueueSlot(self.clone()))
+        inner.queued.insert(team_slug.to_owned(), queued + 1);
+        Ok(QueueSlot {
+            registry: self.clone(),
+            team_slug: team_slug.to_owned(),
+        })
     }
 
     /// Grants a lease when a node has free capacity for the requested devices.
@@ -377,7 +399,12 @@ impl GpuRegistry {
         wait: std::time::Duration,
     ) -> Result<GpuRoute, AcquireError> {
         let deadline = tokio::time::Instant::now() + wait;
-        let _queued = self.queue(limits)?;
+        match self.try_acquire(team_slug, gpus, owner_sub, lease_id, limits) {
+            Ok(route) => return Ok(route),
+            Err(AcquireError::Full) => {}
+            Err(other) => return Err(other),
+        }
+        let _queued = self.queue(team_slug, limits)?;
         loop {
             match self.try_acquire(team_slug, gpus, owner_sub, lease_id, limits) {
                 Ok(route) => return Ok(route),

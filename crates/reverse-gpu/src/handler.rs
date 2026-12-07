@@ -104,7 +104,11 @@ impl GpuHandler {
     }
 
     async fn cancel(&self, id: &str) -> Response<ProxyBody> {
-        if self.manager.cancel(id).await {
+        if self
+            .manager
+            .cancel_and_wait(id, std::time::Duration::from_secs(30))
+            .await
+        {
             let mut response = Response::new(empty());
             *response.status_mut() = StatusCode::NO_CONTENT;
             response

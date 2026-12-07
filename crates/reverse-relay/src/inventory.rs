@@ -173,6 +173,12 @@ pub async fn run(
         tokio::select! {
             _ = ticker.tick() => {}
             () = registry.inventory_changed() => {}
+            () = async {
+                match &gpu {
+                    Some(gpu) => gpu.inventory_changed().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
             () = triggered(&mut shutdown) => break,
         }
         if let Some(at) = last_push {

@@ -14,9 +14,9 @@ import os
 import sys
 import tempfile
 import traceback
-import uuid
 from typing import Any
 
+import numpy as np
 from jupyter_client import KernelManager
 
 MAX_TEXT = 64 * 1024
@@ -63,6 +63,46 @@ def b64encode(value: bytes) -> str:
     return base64.urlsafe_b64encode(value).decode("ascii").rstrip("=")
 
 
+def encode(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, bytes):
+        return {"__bytes__": base64.urlsafe_b64encode(value).decode("ascii").rstrip("=")}
+    if isinstance(value, np.ndarray):
+        buffer = __import__("io").BytesIO()
+        np.save(buffer, value, allow_pickle=False)
+        return {
+            "__ndarray__": base64.urlsafe_b64encode(buffer.getvalue()).decode("ascii").rstrip("="),
+            "dtype": str(value.dtype),
+            "shape": list(value.shape),
+        }
+    if isinstance(value, (list, tuple)):
+        return [encode(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): encode(item) for key, item in value.items()}
+    raise TypeError(f"unsupported argument type: {type(value).__name__}")
+
+
+DECODER = r'''
+import base64 as __ra_b64, json as __ra_json
+import numpy as __ra_np
+
+def __ra_decode(value):
+    if isinstance(value, list):
+        return [__ra_decode(item) for item in value]
+    if isinstance(value, dict):
+        if "__bytes__" in value:
+            raw = str(value["__bytes__"])
+            return __ra_b64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+        if "__ndarray__" in value:
+            raw = str(value["__ndarray__"])
+            data = __ra_b64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+            return __ra_np.load(__import__("io").BytesIO(data), allow_pickle=False)
+        return {str(key): __ra_decode(item) for key, item in value.items()}
+    return value
+'''
+
+
 def decode(value: Any) -> Any:
     if isinstance(value, list):
         return [decode(item) for item in value]
@@ -90,15 +130,22 @@ def program(job: dict[str, Any]) -> str:
     if not isinstance(raw, list) or len(raw) != 2:
         raise ValueError("args must decode to [positional, keyword]")
     positional, keyword = decode(raw[0]), decode(raw[1])
+    if not isinstance(positional, list):
+        raise ValueError("positional arguments must be an array")
     if not isinstance(keyword, dict):
         raise ValueError("keyword arguments must be an object")
-    call = f"__raiversed_call(*{positional!r}, **{keyword!r})"
+    encoded = json.dumps(encode([positional, keyword]))
     return (
-        "def __raiversed_call(*args, **kwargs):\n"
+        DECODER
+        + "\n__raiversed_args = __ra_decode(__ra_json.loads("
+        + repr(encoded)
+        + "))\n"
+        + "def __raiversed_call(*args, **kwargs):\n"
         + indent(job["code"])
         + "\n"
-        + f"__raiversed_result = {call}\n"
+        + "__raiversed_result = __raiversed_call(*__raiversed_args[0], **__raiversed_args[1])\n"
         + ENCODER
+        + "\n__raiversed_result_json\n"
     )
 
 
@@ -110,7 +157,6 @@ def run(job: dict[str, Any]) -> int:
     manager.connection_file = connection
     manager.start_kernel()
     client = manager.client()
-    client.session.key = uuid.uuid4().hex.encode("ascii")
     client.start_channels()
 
     result_text: str | None = None

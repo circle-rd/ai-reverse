@@ -25,6 +25,8 @@ use crate::gpu::registry::{AcquireError, GpuLimits, GpuRegistry, GpuRoute};
 const MAX_GPUS_PER_JOB: u32 = 8;
 const DEFAULT_TIMEOUT_SECS: u64 = 300;
 const SUBMIT_TIMEOUT: Duration = Duration::from_secs(10);
+// The node waits for the sandbox to exit before accepting a cancellation.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(35);
 const JOB_ID_MAX: usize = 128;
 
 /// State of the public GPU API.
@@ -132,6 +134,20 @@ async fn submit(
         .unwrap_or(DEFAULT_TIMEOUT_SECS)
         .clamp(1, state.lease_cap.as_secs());
 
+    let decision = match state.machine.authorize(&token, pool).await {
+        Ok(decision) => decision,
+        Err(error) => {
+            tracing::warn!(%error, pool, "gpu.authorize_failed");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "authorization_unavailable",
+                "the pool could not be checked",
+            );
+        }
+    };
+    if decision.decision != "allow" {
+        return error_response(StatusCode::FORBIDDEN, "denied", "the pool denied the job");
+    }
     let wallet = match state.machine.wallet(&consumer.sub).await {
         Ok(wallet) => wallet,
         Err(error) => {
@@ -147,20 +163,6 @@ async fn submit(
         return insufficient(&state, &wallet.balance);
     }
 
-    let decision = match state.machine.authorize(&token, pool).await {
-        Ok(decision) => decision,
-        Err(error) => {
-            tracing::warn!(%error, pool, "gpu.authorize_failed");
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                "authorization_unavailable",
-                "the pool could not be checked",
-            );
-        }
-    };
-    if decision.decision != "allow" {
-        return error_response(StatusCode::FORBIDDEN, "denied", "the pool denied the job");
-    }
     let Some(lease_id) = new_lease_id() else {
         return error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -226,6 +228,13 @@ async fn submit(
     };
     let response = match tokio::time::timeout(SUBMIT_TIMEOUT, sender.send_request(outgoing)).await {
         Ok(Ok(response)) if response.status() == StatusCode::OK => response,
+        Ok(Ok(response)) if response.status() == StatusCode::BAD_REQUEST => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_job",
+                "the GPU node rejected the job",
+            );
+        }
         Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {
             tracing::warn!(pool, %lease_id, "gpu.node_submit_failed");
             return error_response(
@@ -286,13 +295,26 @@ async fn cancel(
         return error_response(StatusCode::NOT_FOUND, "unknown_lease", "unknown lease");
     }
     let uri = format!("http://{TUNNEL_AUTHORITY}{GPU_JOBS_PATH}/{lease_id}{GPU_CANCEL_SUFFIX}");
-    if let Ok(outgoing) = Request::builder()
+    let cancelled = match Request::builder()
         .method(Method::POST)
         .uri(uri)
         .body(empty())
     {
-        let _ =
-            tokio::time::timeout(SUBMIT_TIMEOUT, found.sender.clone().send_request(outgoing)).await;
+        Ok(outgoing) => {
+            tokio::time::timeout(CANCEL_TIMEOUT, found.sender.clone().send_request(outgoing))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .is_some_and(|response| response.status().is_success())
+        }
+        Err(_) => false,
+    };
+    if !cancelled {
+        return error_response(
+            StatusCode::BAD_GATEWAY,
+            "node_unavailable",
+            "the GPU node did not accept the cancellation",
+        );
     }
     let mut response = Response::new(empty());
     *response.status_mut() = StatusCode::ACCEPTED;
@@ -326,6 +348,7 @@ async fn billing(plan: BillingPlan, mut stopped: mpsc::Receiver<()>) {
     let started = Instant::now();
     let mut billed_secs: u64 = 0;
     let mut total_cost = 0.0_f64;
+    let mut carry = 0.0_f64;
     let mut ticker = interval(plan.state.billing_tick);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let _ = ticker.tick().await;
@@ -333,24 +356,31 @@ async fn billing(plan: BillingPlan, mut stopped: mpsc::Receiver<()>) {
         tokio::select! {
             _ = ticker.tick() => {
                 let (next, cost) = charge(&plan, started, billed_secs, price);
-                billed_secs = next;
-                total_cost += cost;
-                if cost > 0.0 {
-                    debit(&plan, next, cost).await;
+                let amount = carry + cost;
+                if amount < 0.000_001 {
+                    carry = amount;
+                    billed_secs = next;
+                    continue;
+                }
+                if debit(&plan, next, amount).await {
+                    total_cost += amount;
+                    carry = 0.0;
+                    billed_secs = next;
                 }
             }
             message = stopped.recv() => break message.is_some(),
         }
     };
     let (final_target, rest) = charge(&plan, started, billed_secs, price);
-    billed_secs = final_target;
-    total_cost += rest;
-    if rest > 0.0 {
-        debit(&plan, final_target, rest).await;
+    let amount = carry + rest;
+    if amount >= 0.000_001 && debit(&plan, final_target, amount).await {
+        total_cost += amount;
     }
+    billed_secs = final_target;
     if !normal {
         cancel_node(&plan).await;
-    } else if total_cost > 0.0 {
+    }
+    if total_cost > 0.0 {
         record_usage(&plan, total_cost).await;
     }
     tracing::info!(
@@ -362,7 +392,7 @@ async fn billing(plan: BillingPlan, mut stopped: mpsc::Receiver<()>) {
 }
 
 fn charge(plan: &BillingPlan, started: Instant, billed: u64, price: Option<f64>) -> (u64, f64) {
-    let target = started.elapsed().as_secs();
+    let target = started.elapsed().as_secs_f64().ceil() as u64;
     if target <= billed {
         return (billed, 0.0);
     }
@@ -373,10 +403,7 @@ fn charge(plan: &BillingPlan, started: Instant, billed: u64, price: Option<f64>)
     (target, cost)
 }
 
-async fn debit(plan: &BillingPlan, target: u64, cost: f64) {
-    if cost < 0.000_001 {
-        return;
-    }
+async fn debit(plan: &BillingPlan, target: u64, cost: f64) -> bool {
     let key = format!("gpu:{}:{target}", plan.lease_id);
     let cost = format!("{cost:.6}");
     for attempt in 1..=3 {
@@ -386,7 +413,7 @@ async fn debit(plan: &BillingPlan, target: u64, cost: f64) {
             .debit(&plan.consumer, &cost, &key, &plan.application_slug)
             .await
         {
-            Ok(()) => return,
+            Ok(()) => return true,
             Err(error) if attempt < 3 => {
                 tracing::warn!(%error, lease = %plan.lease_id, attempt, "gpu.debit_retry");
                 tokio::time::sleep(Duration::from_millis(500 * attempt)).await;
@@ -396,6 +423,7 @@ async fn debit(plan: &BillingPlan, target: u64, cost: f64) {
             }
         }
     }
+    false
 }
 
 async fn record_usage(plan: &BillingPlan, cost: f64) {

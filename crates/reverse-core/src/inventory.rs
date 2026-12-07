@@ -131,6 +131,7 @@ pub struct ModelSettingsEntry {
 ///
 /// Authoritative: a model absent from `settings` has none (unpriced, unlimited).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct InventoryAnswer {
     /// The settings to apply.
     pub settings: Vec<ModelSettingsEntry>,

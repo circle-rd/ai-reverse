@@ -41,7 +41,11 @@ pub async fn run(
         .await
         .map_err(TunnelError::Handshake)?;
 
-    let info = fetch_info(&sender).await?;
+    tokio::pin!(connection);
+    let info = tokio::select! {
+        info = fetch_info(&sender) => info?,
+        result = &mut connection => return result.map_err(TunnelError::Connection),
+    };
     validate_info(&info)?;
     if let Err(error) = runtime.machine.attach(&identity.sub, &info.team_slug).await {
         tracing::warn!(user = %identity.account, team = %info.team_slug, %error, "gpu.attach_refused");
@@ -74,7 +78,7 @@ pub async fn run(
     );
     let mut shutdown = state.shutdown.clone();
     tokio::select! {
-        result = connection => result.map_err(TunnelError::Connection),
+        result = &mut connection => result.map_err(TunnelError::Connection),
         () = lease.replaced() => Ok(()),
         () = triggered(&mut shutdown) => Ok(()),
     }

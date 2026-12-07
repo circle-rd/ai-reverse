@@ -143,6 +143,8 @@ impl JobRuntime for PodmanRuntime {
             let mut out = BufReader::new(stdout);
             let mut err = BufReader::new(stderr);
             let mut cancelled = false;
+            let mut out_closed = false;
+            let mut err_closed = false;
             loop {
                 tokio::select! {
                     changed = cancel.changed() => {
@@ -152,21 +154,26 @@ impl JobRuntime for PodmanRuntime {
                             break;
                         }
                     }
-                    line = read_line(&mut out) => match line {
+                    line = read_line(&mut out), if !out_closed => match line {
                         Ok(Some(line)) => forward_stdout(&events, &line).await,
-                        Ok(None) => break,
+                        Ok(None) => out_closed = true,
                         Err(error) => {
                             tracing::warn!(%error, "gpu.stdout_read_failed");
+                            let _ = child.start_kill();
                             break;
                         }
                     },
-                    line = read_line(&mut err) => match line {
+                    line = read_line(&mut err), if !err_closed => match line {
                         Ok(Some(line)) => forward_stderr(&events, &line).await,
-                        Ok(None) => {}
+                        Ok(None) => err_closed = true,
                         Err(error) => {
                             tracing::warn!(%error, "gpu.stderr_read_failed");
+                            err_closed = true;
                         }
                     },
+                }
+                if out_closed && err_closed {
+                    break;
                 }
             }
             let status = child
@@ -174,6 +181,7 @@ impl JobRuntime for PodmanRuntime {
                 .await
                 .map_err(|error| RuntimeError::Failed(error.to_string()))?;
             if cancelled {
+                cleanup(&spec.lease_id).await;
                 return Err(RuntimeError::Cancelled);
             }
             if !status.success() {
@@ -182,6 +190,20 @@ impl JobRuntime for PodmanRuntime {
             Ok(())
         })
     }
+}
+
+/// Kills and removes the named container after a cancellation; `--rm` alone does
+/// not run when the podman client is killed.
+async fn cleanup(lease_id: &str) {
+    let _ = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::new("podman")
+            .args(["rm", "--force", &format!("reverse-gpu-{lease_id}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+    )
+    .await;
 }
 
 fn payload(spec: &JobSpec) -> Result<Vec<u8>, RuntimeError> {

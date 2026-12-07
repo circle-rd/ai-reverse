@@ -124,7 +124,7 @@ impl MachineClient {
 
     /// Whether the consumer may start a paid job.
     pub async fn wallet(&self, sub: &str) -> Result<WalletView, GpuAuthError> {
-        let url = format!("{}{WALLET_PATH}/{sub}", self.issuer);
+        let url = wallet_url(&self.issuer, sub, None)?;
         let response = self.get(&url).await?;
         if response.status() != StatusCode::OK {
             return Err(GpuAuthError::Status(response.status()));
@@ -143,7 +143,7 @@ impl MachineClient {
         idempotency_key: &str,
         application_slug: &str,
     ) -> Result<(), GpuAuthError> {
-        let url = format!("{}{WALLET_PATH}/{sub}/usage", self.issuer);
+        let url = wallet_url(&self.issuer, sub, Some("usage"))?;
         let body = serde_json::to_vec(&serde_json::json!({
             "costUsd": cost_usd,
             "idempotencyKey": idempotency_key,
@@ -220,10 +220,24 @@ impl MachineClient {
         if response.status() != StatusCode::OK {
             return Err(GpuAuthError::Status(response.status()));
         }
-        response
+        let decision: Decision = response
             .json()
             .await
-            .map_err(|error| GpuAuthError::Answer(error.to_string()))
+            .map_err(|error| GpuAuthError::Answer(error.to_string()))?;
+        if decision.decision == "allow"
+            && (decision.decision_id.as_deref().is_none_or(str::is_empty)
+                || decision
+                    .application_slug
+                    .as_deref()
+                    .is_none_or(str::is_empty)
+                || decision.resource_uri.as_deref().is_none_or(str::is_empty)
+                || decision.resource_id.as_deref().is_none_or(str::is_empty))
+        {
+            return Err(GpuAuthError::Answer(
+                "an allowed device decision is missing its usage metadata".to_owned(),
+            ));
+        }
+        Ok(decision)
     }
 
     /// Records the provider cost of a finished job; retries are idempotent server-side.
@@ -251,18 +265,33 @@ impl MachineClient {
             "providerSub": provider_sub,
         }))
         .map_err(|error| GpuAuthError::Encode(error.to_string()))?;
-        let response = self
-            .http
-            .post(format!("{}{USAGE_PATH}", self.issuer))
-            .bearer_auth(self.token().await?.expose())
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(body)
-            .send()
-            .await?;
-        match response.status() {
-            StatusCode::CREATED | StatusCode::OK => Ok(()),
-            status => Err(GpuAuthError::Status(status)),
+        for attempt in 1..=3 {
+            let response = self
+                .http
+                .post(format!("{}{USAGE_PATH}", self.issuer))
+                .bearer_auth(self.token().await?.expose())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body.clone())
+                .send()
+                .await;
+            match response {
+                Ok(response) if response.status().is_success() => return Ok(()),
+                Ok(response) => {
+                    if attempt == 3 {
+                        return Err(GpuAuthError::Status(response.status()));
+                    }
+                }
+                Err(error) => {
+                    if attempt == 3 {
+                        return Err(GpuAuthError::Http(error));
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(300 * attempt)).await;
         }
+        Err(GpuAuthError::Answer(
+            "the usage could not be recorded".to_owned(),
+        ))
     }
 
     async fn get(&self, url: &str) -> Result<reqwest::Response, GpuAuthError> {
@@ -297,12 +326,10 @@ impl MachineClient {
             .json()
             .await?;
         let token = SecretString::new(grant.access_token);
-        let ttl = grant
-            .expires_in
-            .map_or(TOKEN_TTL, |seconds| {
-                Duration::from_secs(seconds.saturating_sub(30)).min(TOKEN_TTL)
-            })
-            .max(Duration::from_secs(30));
+        let ttl = grant.expires_in.map_or(TOKEN_TTL, |seconds| {
+            let refresh_at = seconds.saturating_sub(5).max(1);
+            Duration::from_secs(refresh_at).min(TOKEN_TTL)
+        });
         *self.token.lock().expect("token cache poisoned") = Some(CachedToken {
             token: token.clone(),
             expires: Instant::now() + ttl,
@@ -333,6 +360,13 @@ impl MachineClient {
         if discovery.issuer.trim_end_matches('/') != self.issuer {
             return Err(GpuAuthError::Discovery("issuer mismatch".to_owned()));
         }
+        let endpoint = Url::parse(&discovery.token_endpoint)
+            .map_err(|_| GpuAuthError::Discovery("invalid token endpoint".to_owned()))?;
+        if endpoint.scheme() != "https" && !is_loopback(endpoint.host_str()) {
+            return Err(GpuAuthError::Discovery(
+                "the token endpoint must use https".to_owned(),
+            ));
+        }
         let cached = Discovery {
             issuer: discovery.issuer.clone(),
             token_endpoint: discovery.token_endpoint.clone(),
@@ -346,6 +380,30 @@ fn form_body(fields: &[(&str, &str)]) -> Result<String, GpuAuthError> {
     let url = Url::parse_with_params("http://form.invalid/", fields)
         .map_err(|error| GpuAuthError::Encode(error.to_string()))?;
     Ok(url.query().unwrap_or_default().to_owned())
+}
+
+fn wallet_url(base: &str, sub: &str, suffix: Option<&str>) -> Result<String, GpuAuthError> {
+    let mut url = Url::parse(&format!("{base}{WALLET_PATH}/"))
+        .map_err(|error| GpuAuthError::Encode(error.to_string()))?;
+    url.path_segments_mut()
+        .map_err(|_| GpuAuthError::Encode("invalid wallet path".to_owned()))?
+        .push(sub);
+    if let Some(suffix) = suffix {
+        url.path_segments_mut()
+            .map_err(|_| GpuAuthError::Encode("invalid wallet path".to_owned()))?
+            .push(suffix);
+    }
+    Ok(url.to_string())
+}
+
+fn is_loopback(host: Option<&str>) -> bool {
+    match host {
+        Some("localhost") => true,
+        Some(host) => host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback()),
+        None => false,
+    }
 }
 
 /// SHA-256 of the lease id, the 64-hex request id the usage contract wants.

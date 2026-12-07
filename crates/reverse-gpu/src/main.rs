@@ -29,16 +29,32 @@ fn main() -> ExitCode {
 
     runtime.block_on(async move {
         let (stop, stopped) = shutdown::channel();
-        let node = tokio::spawn(reverse_gpu::run(config, stopped));
-        shutdown::wait_for_signal().await;
-        tracing::info!("gpu.stopping");
-        // Receivers also resolve when the sender drops, so a failed send is harmless.
-        let _ = stop.send(true);
-        match node.await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::error!(%error, "gpu.start_failed"),
-            Err(error) => tracing::error!(%error, "gpu.crashed"),
+        let mut node = tokio::spawn(reverse_gpu::run(config, stopped));
+        tokio::select! {
+            () = shutdown::wait_for_signal() => {
+                tracing::info!("gpu.stopping");
+                // Receivers also resolve when the sender drops, so a failed send is harmless.
+                let _ = stop.send(true);
+            }
+            result = &mut node => {
+                match result {
+                    Ok(Ok(())) => tracing::warn!("gpu.stopped_early"),
+                    Ok(Err(error)) => tracing::error!(%error, "gpu.start_failed"),
+                    Err(error) => tracing::error!(%error, "gpu.crashed"),
+                }
+                return ExitCode::from(1);
+            }
         }
-    });
-    ExitCode::SUCCESS
+        match node.await {
+            Ok(Ok(())) => ExitCode::SUCCESS,
+            Ok(Err(error)) => {
+                tracing::error!(%error, "gpu.start_failed");
+                ExitCode::from(1)
+            }
+            Err(error) => {
+                tracing::error!(%error, "gpu.crashed");
+                ExitCode::from(1)
+            }
+        }
+    })
 }

@@ -7,8 +7,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reverse_core::wire::{GpuEvent, GpuJobRequest, GpuRequestError};
+use std::sync::Arc as StdArc;
 use thiserror::Error;
-use tokio::sync::{Mutex, Semaphore, mpsc, watch};
+
+use tokio::sync::{Mutex, Notify, Semaphore, mpsc, watch};
 
 /// One validated job handed to a runtime.
 #[derive(Debug, Clone)]
@@ -62,6 +64,11 @@ pub struct JobLimits {
     pub max_timeout: Duration,
 }
 
+struct JobHandle {
+    cancel: watch::Sender<bool>,
+    done: StdArc<Notify>,
+}
+
 /// Why a job was refused.
 #[derive(Debug, Error)]
 pub enum JobRejection {
@@ -81,7 +88,7 @@ pub struct JobManager {
     runtime: Arc<dyn JobRuntime>,
     limits: JobLimits,
     slots: Arc<Semaphore>,
-    running: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    running: Arc<Mutex<HashMap<String, JobHandle>>>,
 }
 
 impl JobManager {
@@ -115,12 +122,19 @@ impl JobManager {
             Err(_) => return Err(JobRejection::Busy),
         };
         let (cancel, cancel_rx) = watch::channel(false);
+        let done = StdArc::new(Notify::new());
         {
             let mut running = self.running.lock().await;
             if running.contains_key(&request.lease_id) {
                 return Err(JobRejection::Duplicate);
             }
-            running.insert(request.lease_id.clone(), cancel);
+            running.insert(
+                request.lease_id.clone(),
+                JobHandle {
+                    cancel,
+                    done: done.clone(),
+                },
+            );
         }
         let args = match request.decode_args() {
             Ok(args) => args,
@@ -140,17 +154,26 @@ impl JobManager {
         let runtime = self.runtime.clone();
         let running = self.running.clone();
         tokio::spawn(async move {
-            run_job(runtime, running, spec, events, cancel_rx).await;
+            run_job(runtime, running, spec, events, cancel_rx, done).await;
             drop(permit);
         });
         Ok(receiver)
     }
 
-    /// Requests cancellation of a running lease.
-    pub async fn cancel(&self, lease_id: &str) -> bool {
-        let running = self.running.lock().await;
-        match running.get(lease_id) {
-            Some(sender) => sender.send(true).is_ok(),
+    /// Requests cancellation and waits (bounded) until the sandbox is gone.
+    pub async fn cancel_and_wait(&self, lease_id: &str, wait: Duration) -> bool {
+        let done = {
+            let running = self.running.lock().await;
+            match running.get(lease_id) {
+                Some(handle) => {
+                    let _ = handle.cancel.send(true);
+                    Some(handle.done.clone())
+                }
+                None => None,
+            }
+        };
+        match done {
+            Some(done) => tokio::time::timeout(wait, done.notified()).await.is_ok(),
             None => false,
         }
     }
@@ -158,10 +181,11 @@ impl JobManager {
 
 async fn run_job(
     runtime: Arc<dyn JobRuntime>,
-    running: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    running: Arc<Mutex<HashMap<String, JobHandle>>>,
     spec: JobSpec,
     events: mpsc::Sender<GpuEvent>,
     cancel: watch::Receiver<bool>,
+    done: StdArc<Notify>,
 ) {
     let started = Instant::now();
     send(&events, GpuEvent::Started { lease_secs: 0 }).await;
@@ -192,6 +216,7 @@ async fn run_job(
     )
     .await;
     running.lock().await.remove(&spec.lease_id);
+    done.notify_waiters();
 }
 
 async fn send(events: &mpsc::Sender<GpuEvent>, event: GpuEvent) {
@@ -317,7 +342,11 @@ mod tests {
         );
         let rx = manager.start(request(), &[0]).await.expect("admit");
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(manager.cancel("lease-1").await);
+        assert!(
+            manager
+                .cancel_and_wait("lease-1", Duration::from_secs(1))
+                .await
+        );
         let events = collect(rx).await;
         assert!(seen.load(Ordering::SeqCst));
         assert!(
@@ -348,7 +377,9 @@ mod tests {
             manager.start(other, &[0]).await,
             Err(JobRejection::Busy)
         ));
-        manager.cancel("lease-1").await;
+        manager
+            .cancel_and_wait("lease-1", Duration::from_secs(1))
+            .await;
         drop(first);
     }
 
