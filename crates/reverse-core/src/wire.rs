@@ -374,6 +374,89 @@ pub enum GpuRequestError {
     BadIndexes(usize),
 }
 
+/// Checks the outer `[positional, keyword]` shape without decoding nested
+/// values, so arbitrary-size integers and deep structures reach Python intact.
+fn args_pair_shape(bytes: &[u8]) -> bool {
+    let mut index = 0;
+    let skip = |index: &mut usize| {
+        while bytes.get(*index).is_some_and(u8::is_ascii_whitespace) {
+            *index += 1;
+        }
+    };
+    skip(&mut index);
+    if bytes.get(index) != Some(&b'[') {
+        return false;
+    }
+    index += 1;
+    skip(&mut index);
+    if bytes.get(index) != Some(&b'[') {
+        return false;
+    }
+    let Some(next) = skip_value(bytes, index) else {
+        return false;
+    };
+    index = next;
+    skip(&mut index);
+    if bytes.get(index) != Some(&b',') {
+        return false;
+    }
+    index += 1;
+    skip(&mut index);
+    if bytes.get(index) != Some(&b'{') {
+        return false;
+    }
+    let Some(next) = skip_value(bytes, index) else {
+        return false;
+    };
+    index = next;
+    skip(&mut index);
+    bytes.get(index) == Some(&b']') && {
+        index += 1;
+        skip(&mut index);
+        index == bytes.len()
+    }
+}
+
+/// Skips one JSON value without interpreting it; returns the index after it.
+fn skip_value(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut depth = 0_i32;
+    let mut index = start;
+    let mut in_string = false;
+    let mut escaped = false;
+    while let Some(&byte) = bytes.get(index) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else {
+            match byte {
+                b'"' => in_string = true,
+                b'[' | b'{' => depth += 1,
+                b']' | b'}' => {
+                    if depth == 0 {
+                        return (index > start).then_some(index);
+                    }
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(index + 1);
+                    }
+                }
+                b',' if depth == 0 => return (index > start).then_some(index),
+                b' ' | b'\n' | b'\r' | b'\t' if depth == 0 => {
+                    return (index > start).then_some(index);
+                }
+                _ => {}
+            }
+        }
+        index += 1;
+    }
+    (depth == 0 && !in_string && index > start).then_some(index)
+}
+
 fn valid_lease_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
@@ -426,12 +509,7 @@ impl GpuJobRequest {
         if args.len() > GPU_MAX_ARGS_BYTES {
             return Err(GpuRequestError::ArgsTooLarge(GPU_MAX_ARGS_BYTES));
         }
-        let shape: serde_json::Value =
-            serde_json::from_slice(&args).map_err(|_| GpuRequestError::BadArgsShape)?;
-        let valid = shape
-            .as_array()
-            .is_some_and(|pair| pair.len() == 2 && pair[0].is_array() && pair[1].is_object());
-        if !valid {
+        if !args_pair_shape(&args) {
             return Err(GpuRequestError::BadArgsShape);
         }
         Ok(())
@@ -710,10 +788,36 @@ mod tests {
         assert!(matches!(
             GpuJobRequest {
                 timeout_secs: 0,
-                ..job
+                ..job.clone()
             }
             .validate(1024, 2, 60, &[0]),
             Err(GpuRequestError::BadTimeout(60))
         ));
+        assert!(matches!(
+            GpuJobRequest {
+                gpus: 2,
+                gpu_indexes: vec![0, 0],
+                ..job.clone()
+            }
+            .validate(1024, 2, 60, &[0, 1]),
+            Err(GpuRequestError::BadIndexes(2))
+        ));
+        assert!(matches!(
+            GpuJobRequest {
+                args: URL_SAFE_NO_PAD.encode(b"{}"),
+                ..job.clone()
+            }
+            .validate(1024, 2, 60, &[0]),
+            Err(GpuRequestError::BadArgsShape)
+        ));
+        let big = URL_SAFE_NO_PAD.encode(b"[[9007199254740993],{}]");
+        assert_eq!(
+            GpuJobRequest {
+                args: big,
+                ..job.clone()
+            }
+            .validate(1024, 2, 60, &[0]),
+            Ok(())
+        );
     }
 }
