@@ -7,10 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reverse_core::wire::{GpuEvent, GpuJobRequest, GpuRequestError};
-use std::sync::Arc as StdArc;
 use thiserror::Error;
 
-use tokio::sync::{Mutex, Notify, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex, Semaphore, mpsc, watch};
 
 /// One validated job handed to a runtime.
 #[derive(Debug, Clone)]
@@ -75,7 +74,7 @@ pub struct JobLimits {
 
 struct JobHandle {
     cancel: watch::Sender<bool>,
-    done: StdArc<Notify>,
+    done: watch::Sender<bool>,
 }
 
 /// What happened after a cancellation request.
@@ -142,7 +141,7 @@ impl JobManager {
             Err(_) => return Err(JobRejection::Busy),
         };
         let (cancel, cancel_rx) = watch::channel(false);
-        let done = StdArc::new(Notify::new());
+        let (done, _) = watch::channel(false);
         {
             let mut running = self.running.lock().await;
             if running.contains_key(&request.lease_id) {
@@ -182,21 +181,18 @@ impl JobManager {
 
     /// Requests cancellation and waits (bounded) until the sandbox is gone.
     pub async fn cancel_and_wait(&self, lease_id: &str, wait: Duration) -> CancelOutcome {
-        let done = {
+        let target = {
             let running = self.running.lock().await;
-            running.get(lease_id).map(|handle| {
-                let done = handle.done.clone();
-                let _ = handle.cancel.send(true);
-                done
-            })
+            running
+                .get(lease_id)
+                .map(|handle| (handle.done.subscribe(), handle.cancel.clone()))
         };
-        match done {
-            Some(done) => {
-                let waiter = done.notified();
-                if tokio::time::timeout(wait, waiter).await.is_ok() {
-                    CancelOutcome::Done
-                } else {
-                    CancelOutcome::TimedOut
+        match target {
+            Some((mut done, cancel)) => {
+                let _ = cancel.send(true);
+                match tokio::time::timeout(wait, done.changed()).await {
+                    Ok(Ok(())) | Ok(Err(_)) => CancelOutcome::Done,
+                    Err(_) => CancelOutcome::TimedOut,
                 }
             }
             None => CancelOutcome::Unknown,
@@ -207,30 +203,31 @@ impl JobManager {
     /// stop. Used when the tunnel drops: the relay can no longer bill, track
     /// or cancel the jobs, so the GPUs must be released here.
     pub async fn cancel_all(&self, wait: Duration) -> usize {
-        let handles: Vec<(watch::Sender<bool>, StdArc<Notify>)> = {
+        let handles: Vec<(watch::Sender<bool>, watch::Receiver<bool>)> = {
             let mut running = self.running.lock().await;
             running
                 .drain()
-                .map(|(_, handle)| (handle.cancel, handle.done))
+                .map(|(_, handle)| (handle.cancel, handle.done.subscribe()))
                 .collect()
         };
         let count = handles.len();
         if count == 0 {
             return 0;
         }
-        let waiters: Vec<_> = handles
-            .iter()
-            .map(|(_, done)| Box::pin(done.notified()))
-            .collect();
+        let mut waiters: Vec<watch::Receiver<bool>> =
+            handles.iter().map(|(_, done)| done.clone()).collect();
         for (cancel, _) in &handles {
             let _ = cancel.send(true);
         }
         let wait_all = async move {
-            for waiter in waiters {
-                let _ = waiter.await;
+            for waiter in waiters.iter_mut() {
+                // Err means the sender was dropped: the job is over.
+                let _ = waiter.changed().await;
             }
         };
-        let _ = tokio::time::timeout(wait, wait_all).await;
+        if tokio::time::timeout(wait, wait_all).await.is_err() {
+            tracing::warn!(count, "gpu.cancel_all_timeout");
+        }
         count
     }
 }
@@ -241,7 +238,7 @@ async fn run_job(
     spec: JobSpec,
     events: mpsc::Sender<GpuEvent>,
     cancel: watch::Receiver<bool>,
-    done: StdArc<Notify>,
+    done: watch::Sender<bool>,
 ) {
     let started = Instant::now();
     let outcome = tokio::time::timeout(
@@ -274,7 +271,7 @@ async fn run_job(
     )
     .await;
     running.lock().await.remove(&spec.lease_id);
-    done.notify_one();
+    let _ = done.send(true);
 }
 
 async fn send(events: &mpsc::Sender<GpuEvent>, event: GpuEvent) {
@@ -418,7 +415,10 @@ mod tests {
         request.timeout_secs = 1;
         let rx = manager.start(request, &[0]).await.expect("admit");
         let _events = collect(rx).await;
-        assert_eq!(reaped_rx.recv().await.as_deref(), Some("lease-1"));
+        let reaped = tokio::time::timeout(Duration::from_secs(5), reaped_rx.recv())
+            .await
+            .expect("reap must be called on the timeout path");
+        assert_eq!(reaped.as_deref(), Some("lease-1"));
     }
 
     #[tokio::test]

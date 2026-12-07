@@ -20,6 +20,10 @@ import numpy as np
 from jupyter_client import KernelManager
 
 MAX_TEXT = 64 * 1024
+# The node drops any NDJSON frame larger than 1 MiB; the base64 form of the raw
+# result must stay below that including the JSON envelope overhead.
+MAX_RESULT_ENCODED = MAX_TEXT * 16 - 256
+MAX_RESULT_RAW = (MAX_RESULT_ENCODED // 4) * 3
 
 # Runs inside the kernel: turns the result into JSON with numpy arrays as .npy
 # and bytes as base64. Pickle is never used.
@@ -200,7 +204,7 @@ def run(job: dict[str, Any]) -> int:
         if not failed:
             try:
                 with open("/work/.result.json", "rb") as handle:
-                    raw = handle.read()
+                    raw = handle.read(MAX_RESULT_RAW + 1)
             except OSError:
                 failed = True
                 emit(
@@ -212,11 +216,14 @@ def run(job: dict[str, Any]) -> int:
                     }
                 )
             else:
-                encoded = b64encode(raw)
-                if len(encoded) > MAX_TEXT * 16:
+                if len(raw) > MAX_RESULT_RAW:
                     emit({"type": "error", "ename": "ResultTooLarge", "evalue": "the result exceeds the frame limit", "traceback": []})
                 else:
-                    emit({"type": "result", "data": encoded})
+                    encoded = b64encode(raw)
+                    if len(encoded) > MAX_RESULT_ENCODED:
+                        emit({"type": "error", "ename": "ResultTooLarge", "evalue": "the result exceeds the frame limit", "traceback": []})
+                    else:
+                        emit({"type": "result", "data": encoded})
         return 0 if not failed else 1
     finally:
         client.stop_channels()

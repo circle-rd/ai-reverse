@@ -341,6 +341,9 @@ struct BillingPlan {
     route: GpuRoute,
 }
 
+/// Consecutive failed debit ticks tolerated before the job is stopped.
+const MAX_DEBIT_FAILURES: u32 = 3;
+
 async fn billing(plan: BillingPlan, mut stopped: mpsc::Receiver<()>) {
     let price = plan
         .state
@@ -358,6 +361,7 @@ async fn billing(plan: BillingPlan, mut stopped: mpsc::Receiver<()>) {
     let mut billed_secs: u64 = 0;
     let mut accrued_cost = 0.0_f64;
     let mut carry = 0.0_f64;
+    let mut consecutive_failures: u32 = 0;
     let mut ticker = interval(plan.state.billing_tick);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let _ = ticker.tick().await;
@@ -371,13 +375,17 @@ async fn billing(plan: BillingPlan, mut stopped: mpsc::Receiver<()>) {
                     billed_secs = next;
                     continue;
                 }
-                accrued_cost += amount;
                 if debit(&plan, next, amount).await {
+                    accrued_cost += amount;
                     carry = 0.0;
                     billed_secs = next;
-                } else {
-                    // The wallet can no longer pay: stop the job instead of
-                    // letting an unpaid consumer keep the GPU.
+                    consecutive_failures = 0;
+                    continue;
+                }
+                consecutive_failures += 1;
+                // Transient wallet outages get a few strikes; only a persistent
+                // failure stops the job, so one flaky tick cannot kill a run.
+                if consecutive_failures >= MAX_DEBIT_FAILURES {
                     tracing::warn!(lease = %plan.lease_id, "gpu.debit_failed_cancel");
                     break false;
                 }
@@ -388,6 +396,7 @@ async fn billing(plan: BillingPlan, mut stopped: mpsc::Receiver<()>) {
     let (final_target, rest) = charge(&plan, started, billed_secs, price);
     let amount = carry + rest;
     if amount >= 0.000_001 {
+        // The GPU time was consumed whether or not the debit lands.
         accrued_cost += amount;
         let _ = debit(&plan, final_target, amount).await;
     }

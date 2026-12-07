@@ -47,9 +47,13 @@ pub trait TunnelHandler: Send + Sync + 'static {
     /// Routes one request received through the tunnel.
     fn handle(&self, request: Request<Incoming>) -> HandlerFuture;
 
-    /// Called when the tunnel ends, before reconnecting or returning. GPU
-    /// nodes use it to stop sandboxes the relay can no longer bill, track or
-    /// cancel; proxies that hold no local state keep the no-op default.
+    /// Called after each connect attempt ends (including failed dials), before
+    /// the next backoff or before returning. GPU nodes use it to stop sandboxes
+    /// the relay can no longer bill, track or cancel; proxies that hold no
+    /// local state keep the no-op default.
+    ///
+    /// Note the hook runs after the tunnel has ended; time spent here does
+    /// not count toward the connection-stability measurement.
     fn on_disconnect(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async {})
     }
@@ -103,6 +107,7 @@ pub async fn run_with<H: TunnelHandler>(
         }
         let started = Instant::now();
         let outcome = attempt(&config, tls.as_ref(), &mut session, &handler, &mut shutdown).await;
+        let uptime = started.elapsed();
         handler.on_disconnect().await;
         match outcome {
             Attempt::Stopped => return Ok(()),
@@ -112,7 +117,7 @@ pub async fn run_with<H: TunnelHandler>(
         if *shutdown.borrow() {
             return Ok(());
         }
-        if started.elapsed() >= STABLE_AFTER {
+        if uptime >= STABLE_AFTER {
             delay = config.reconnect_min;
         }
         tokio::select! {

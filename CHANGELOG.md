@@ -17,12 +17,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `reverse-gpu` image runner: the kernel now writes the result JSON to the
   sandbox filesystem and the runner reads it back, instead of parsing the
   kernel's repr of the payload, which produced unparseable frames.
-- Relay: a job whose wallet can no longer cover the next tick is cancelled and
-  its GPUs released, instead of running on unpaid.
-- Relay: the billing-stop path and node reconnect paths cancel instead of
-  leaking leases.
+- Relay: a job whose wallet debit keeps failing (three consecutive ticks) is
+  cancelled and its GPUs released, instead of running on unpaid; a single
+  transient failure no longer stops a job.
 
-
+## [0.4.0] - 2026-12-07
 
 ### Added
 
