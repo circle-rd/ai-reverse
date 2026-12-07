@@ -1,6 +1,8 @@
 //! The `/_agent/gpu*` surface served through the relay tunnel.
 
 use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use http::{Method, Request, Response, StatusCode, header};
@@ -127,6 +129,16 @@ impl GpuHandler {
 }
 
 impl TunnelHandler for GpuHandler {
+    fn on_disconnect(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let manager = self.manager.clone();
+        Box::pin(async move {
+            let cancelled = manager.cancel_all(std::time::Duration::from_secs(15)).await;
+            if cancelled > 0 {
+                tracing::warn!(cancelled, "gpu.tunnel_lost_jobs_cancelled");
+            }
+        })
+    }
+
     fn handle(&self, request: Request<Incoming>) -> HandlerFuture {
         let info = self.info.clone();
         let manager = self.manager.clone();
@@ -180,6 +192,87 @@ fn not_found() -> Response<ProxyBody> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jobs::JobManager;
+    use reverse_core::wire::{GpuDevice, GpuInfo};
+
+    fn info() -> Arc<GpuInfo> {
+        Arc::new(GpuInfo {
+            team_slug: "team-a".to_owned(),
+            gpus: vec![GpuDevice {
+                index: 0,
+                name: "Fake".to_owned(),
+                vram_mb: 24 * 1024,
+            }],
+            max_jobs: 1,
+        })
+    }
+
+    #[tokio::test]
+    async fn on_disconnect_cancels_running_jobs() {
+        use crate::jobs::{JobRuntime, JobSpec, RuntimeError};
+        use reverse_core::wire::GpuJobRequest;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::{mpsc, watch};
+        struct Hang {
+            cancelled: Arc<AtomicBool>,
+        }
+        impl JobRuntime for Hang {
+            fn run(
+                &self,
+                _spec: JobSpec,
+                events: mpsc::Sender<reverse_core::wire::GpuEvent>,
+                cancel: watch::Receiver<bool>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), RuntimeError>> + Send>>
+            {
+                let cancelled = self.cancelled.clone();
+                Box::pin(async move {
+                    let _ = events
+                        .send(reverse_core::wire::GpuEvent::Started { lease_secs: 0 })
+                        .await;
+                    let mut cancel = cancel;
+                    loop {
+                        if *cancel.borrow() {
+                            cancelled.store(true, Ordering::SeqCst);
+                            return Err(RuntimeError::Cancelled);
+                        }
+                        if cancel.changed().await.is_err() {
+                            cancelled.store(true, Ordering::SeqCst);
+                            return Err(RuntimeError::Cancelled);
+                        }
+                    }
+                })
+            }
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let manager = Arc::new(JobManager::new(
+            Arc::new(Hang {
+                cancelled: cancelled.clone(),
+            }),
+            crate::jobs::JobLimits {
+                max_code_bytes: 1024,
+                max_jobs: 1,
+                max_timeout: std::time::Duration::from_secs(60),
+                max_gpus: 1,
+            },
+        ));
+        let handler = GpuHandler::new(info(), manager.clone(), 1024);
+        manager
+            .start(
+                GpuJobRequest {
+                    code: "return 1".to_owned(),
+                    args: "W1tdLHt9XQ".to_owned(),
+                    gpus: 1,
+                    timeout_secs: 30,
+                    lease_id: "lease-1".to_owned(),
+                    gpu_indexes: vec![0],
+                },
+                &[0],
+            )
+            .await
+            .expect("admit");
+        handler.on_disconnect().await;
+        assert!(cancelled.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn the_cancel_path_parses_only_its_own_shape() {

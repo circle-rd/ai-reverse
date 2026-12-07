@@ -20,6 +20,10 @@ import numpy as np
 from jupyter_client import KernelManager
 
 MAX_TEXT = 64 * 1024
+# The node drops any NDJSON frame larger than 1 MiB; the base64 form of the raw
+# result must stay below that including the JSON envelope overhead.
+MAX_RESULT_ENCODED = MAX_TEXT * 16 - 256
+MAX_RESULT_RAW = (MAX_RESULT_ENCODED // 4) * 3
 
 # Runs inside the kernel: turns the result into JSON with numpy arrays as .npy
 # and bytes as base64. Pickle is never used.
@@ -47,6 +51,8 @@ def __ra_encode(value):
     raise TypeError("unsupported result type: " + type(value).__name__)
 
 __raiversed_result_json = __ra_json.dumps(__ra_encode(__raiversed_result))
+with open("/work/.result.json", "w", encoding="utf-8") as __ra_fh:
+    __ra_fh.write(__raiversed_result_json)
 '''
 
 
@@ -145,7 +151,6 @@ def program(job: dict[str, Any]) -> str:
         + "\n"
         + "__raiversed_result = __raiversed_call(*__raiversed_args[0], **__raiversed_args[1])\n"
         + ENCODER
-        + "\n__raiversed_result_json\n"
     )
 
 
@@ -159,7 +164,6 @@ def run(job: dict[str, Any]) -> int:
     client = manager.client()
     client.start_channels()
 
-    result_text: str | None = None
     failed = False
     try:
         client.wait_for_ready(timeout=60)
@@ -191,22 +195,35 @@ def run(job: dict[str, Any]) -> int:
                         ],
                     }
                 )
-            elif kind == "execute_result":
-                data = content.get("data", {})
-                if isinstance(data, dict) and isinstance(data.get("text/plain"), str):
-                    result_text = data["text/plain"]
             elif kind == "status" and content.get("execution_state") == "idle":
                 idle = True
 
         reply = client.get_shell_msg(timeout=30)
         if reply["content"].get("status") != "ok":
             failed = True
-        if not failed and result_text is not None:
-            encoded = b64encode(result_text.encode("utf-8"))
-            if len(encoded) > MAX_TEXT * 16:
-                emit({"type": "error", "ename": "ResultTooLarge", "evalue": "the result exceeds the frame limit", "traceback": []})
+        if not failed:
+            try:
+                with open("/work/.result.json", "rb") as handle:
+                    raw = handle.read(MAX_RESULT_RAW + 1)
+            except OSError:
+                failed = True
+                emit(
+                    {
+                        "type": "error",
+                        "ename": "ProtocolError",
+                        "evalue": "the sandbox did not produce a result",
+                        "traceback": [],
+                    }
+                )
             else:
-                emit({"type": "result", "data": encoded})
+                if len(raw) > MAX_RESULT_RAW:
+                    emit({"type": "error", "ename": "ResultTooLarge", "evalue": "the result exceeds the frame limit", "traceback": []})
+                else:
+                    encoded = b64encode(raw)
+                    if len(encoded) > MAX_RESULT_ENCODED:
+                        emit({"type": "error", "ename": "ResultTooLarge", "evalue": "the result exceeds the frame limit", "traceback": []})
+                    else:
+                        emit({"type": "result", "data": encoded})
         return 0 if not failed else 1
     finally:
         client.stop_channels()

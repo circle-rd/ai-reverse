@@ -110,6 +110,13 @@ impl PodmanRuntime {
 }
 
 impl JobRuntime for PodmanRuntime {
+    fn reap(&self, lease_id: &str) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let lease_id = lease_id.to_owned();
+        Box::pin(async move {
+            cleanup(&lease_id).await;
+        })
+    }
+
     fn run(
         &self,
         spec: JobSpec,
@@ -194,10 +201,10 @@ impl JobRuntime for PodmanRuntime {
     }
 }
 
-/// Kills and removes the named container after a cancellation; `--rm` alone does
-/// not run when the podman client is killed.
-async fn cleanup(lease_id: &str) {
-    let _ = tokio::time::timeout(
+/// Kills and removes the named container after a cancellation or a dropped job;
+/// `--rm` alone does not run when the podman client is killed.
+pub(crate) async fn cleanup(lease_id: &str) {
+    let outcome = tokio::time::timeout(
         Duration::from_secs(10),
         tokio::process::Command::new("podman")
             .args(["rm", "--force", &format!("reverse-gpu-{lease_id}")])
@@ -207,6 +214,18 @@ async fn cleanup(lease_id: &str) {
             .status(),
     )
     .await;
+    match outcome {
+        Ok(Ok(status)) if status.success() => {}
+        Ok(Ok(status)) => {
+            tracing::warn!(lease = lease_id, %status, "gpu.cleanup_failed");
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(lease = lease_id, %error, "gpu.cleanup_failed");
+        }
+        Err(_) => {
+            tracing::warn!(lease = lease_id, "gpu.cleanup_timeout");
+        }
+    }
 }
 
 fn payload(spec: &JobSpec) -> Result<Vec<u8>, RuntimeError> {

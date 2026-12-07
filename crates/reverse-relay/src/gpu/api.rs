@@ -1,6 +1,8 @@
 //! The public GPU job surface: `POST /gpu/v1/pools/{slug}/jobs` and cancels.
 
 use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,7 +21,7 @@ use tokio::sync::mpsc;
 use tokio::time::{MissedTickBehavior, interval};
 
 use crate::auth::AuthState;
-use crate::gpu::authz::{Decision, MachineClient};
+use crate::gpu::authz::{Decision, GpuAuthError, MachineClient};
 use crate::gpu::registry::{AcquireError, GpuLimits, GpuRegistry, GpuRoute};
 
 const MAX_GPUS_PER_JOB: u32 = 8;
@@ -259,8 +261,19 @@ async fn submit(
             "the pool could not be checked",
         );
     };
+    let price = state
+        .registry
+        .price(
+            decision
+                .resource_uri
+                .as_deref()
+                .and_then(pool_of_uri)
+                .unwrap_or_default(),
+        )
+        .and_then(|raw| raw.parse::<f64>().ok())
+        .filter(|price| *price > 0.0);
     let plan = BillingPlan {
-        state: state.clone(),
+        wallet: state.machine.clone(),
         consumer: consumer.sub.clone(),
         application_slug,
         decision: decision.clone(),
@@ -268,6 +281,8 @@ async fn submit(
         provider_sub: route.node_owner_sub.clone(),
         gpus: job.gpus as usize,
         route,
+        price,
+        billing_tick: state.billing_tick,
     };
     tokio::spawn(billing(plan, stopped));
     tracing::info!(pool, %lease_id, user = %consumer.sub, gpus = job.gpus, "gpu.job_started");
@@ -331,7 +346,7 @@ async fn cancel(
 }
 
 struct BillingPlan {
-    state: Arc<GpuApiState>,
+    wallet: Arc<dyn Wallet>,
     consumer: String,
     application_slug: String,
     decision: Decision,
@@ -339,26 +354,74 @@ struct BillingPlan {
     provider_sub: String,
     gpus: usize,
     route: GpuRoute,
+    price: Option<f64>,
+    billing_tick: Duration,
 }
 
+/// The two wallet operations the billing loop needs; `MachineClient` is the
+/// production implementation, tests substitute a scripted one.
+pub(crate) trait Wallet: Send + Sync {
+    fn debit<'a>(
+        &'a self,
+        sub: &'a str,
+        cost_usd: &'a str,
+        idempotency_key: &'a str,
+        application_slug: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GpuAuthError>> + Send + 'a>>;
+
+    fn record_usage<'a>(
+        &'a self,
+        decision_id: &'a str,
+        resource_id: &'a str,
+        resource_uri: &'a str,
+        lease_id: &'a str,
+        provider_sub: &'a str,
+        cost_usd: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GpuAuthError>> + Send + 'a>>;
+}
+
+impl Wallet for MachineClient {
+    fn debit<'a>(
+        &'a self,
+        sub: &'a str,
+        cost_usd: &'a str,
+        idempotency_key: &'a str,
+        application_slug: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GpuAuthError>> + Send + 'a>> {
+        Box::pin(self.debit(sub, cost_usd, idempotency_key, application_slug))
+    }
+
+    fn record_usage<'a>(
+        &'a self,
+        decision_id: &'a str,
+        resource_id: &'a str,
+        resource_uri: &'a str,
+        lease_id: &'a str,
+        provider_sub: &'a str,
+        cost_usd: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GpuAuthError>> + Send + 'a>> {
+        Box::pin(self.record_usage(
+            decision_id,
+            resource_id,
+            resource_uri,
+            lease_id,
+            provider_sub,
+            cost_usd,
+        ))
+    }
+}
+
+/// Consecutive failed debit ticks tolerated before the job is stopped.
+const MAX_DEBIT_FAILURES: u32 = 3;
+
 async fn billing(plan: BillingPlan, mut stopped: mpsc::Receiver<()>) {
-    let price = plan
-        .state
-        .registry
-        .price(
-            plan.decision
-                .resource_uri
-                .as_deref()
-                .and_then(pool_of_uri)
-                .unwrap_or_default(),
-        )
-        .and_then(|raw| raw.parse::<f64>().ok())
-        .filter(|price| *price > 0.0);
+    let price = plan.price;
     let started = Instant::now();
     let mut billed_secs: u64 = 0;
     let mut accrued_cost = 0.0_f64;
     let mut carry = 0.0_f64;
-    let mut ticker = interval(plan.state.billing_tick);
+    let mut consecutive_failures: u32 = 0;
+    let mut ticker = interval(plan.billing_tick);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let _ = ticker.tick().await;
     let normal = loop {
@@ -371,10 +434,19 @@ async fn billing(plan: BillingPlan, mut stopped: mpsc::Receiver<()>) {
                     billed_secs = next;
                     continue;
                 }
-                accrued_cost += amount;
-                if debit(&plan, next, amount).await {
+                if debit(&plan, billed_secs, next, amount).await {
+                    accrued_cost += amount;
                     carry = 0.0;
                     billed_secs = next;
+                    consecutive_failures = 0;
+                    continue;
+                }
+                consecutive_failures += 1;
+                // Transient wallet outages get a few strikes; only a persistent
+                // failure stops the job, so one flaky tick cannot kill a run.
+                if consecutive_failures >= MAX_DEBIT_FAILURES {
+                    tracing::warn!(lease = %plan.lease_id, "gpu.debit_failed_cancel");
+                    break false;
                 }
             }
             message = stopped.recv() => break message.is_some(),
@@ -383,8 +455,9 @@ async fn billing(plan: BillingPlan, mut stopped: mpsc::Receiver<()>) {
     let (final_target, rest) = charge(&plan, started, billed_secs, price);
     let amount = carry + rest;
     if amount >= 0.000_001 {
+        // The GPU time was consumed whether or not the debit lands.
         accrued_cost += amount;
-        let _ = debit(&plan, final_target, amount).await;
+        let _ = debit(&plan, billed_secs, final_target, amount).await;
     }
     billed_secs = final_target;
     if !normal {
@@ -413,13 +486,14 @@ fn charge(plan: &BillingPlan, started: Instant, billed: u64, price: Option<f64>)
     (target, cost)
 }
 
-async fn debit(plan: &BillingPlan, target: u64, cost: f64) -> bool {
-    let key = format!("gpu:{}:{target}", plan.lease_id);
+async fn debit(plan: &BillingPlan, from_secs: u64, to_secs: u64, cost: f64) -> bool {
+    // Window-scoped: retrying a window reuses the same key, so a response
+    // lost after a commit cannot be charged twice.
+    let key = format!("gpu:{}:{from_secs}-{to_secs}", plan.lease_id);
     let cost = format!("{cost:.6}");
     for attempt in 1..=3 {
         match plan
-            .state
-            .machine
+            .wallet
             .debit(&plan.consumer, &cost, &key, &plan.application_slug)
             .await
         {
@@ -446,8 +520,7 @@ async fn record_usage(plan: &BillingPlan, cost: f64) {
     };
     let cost = format!("{cost:.6}");
     if let Err(error) = plan
-        .state
-        .machine
+        .wallet
         .record_usage(
             decision,
             resource_id,
@@ -600,5 +673,248 @@ mod tests {
         let id = new_lease_id().expect("lease");
         assert_eq!(id.len(), 32);
         assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+}
+
+#[cfg(test)]
+mod billing_tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use hyper::server::conn::http2;
+    use hyper::service::service_fn;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use reverse_core::wire::GpuDevice;
+
+    use crate::gpu::registry::{GpuLimits, GpuRegistry, TunnelSender};
+
+    #[derive(Default)]
+    struct ScriptedWallet {
+        script: Mutex<VecDeque<bool>>,
+        keys: Mutex<Vec<String>>,
+        usage: Mutex<Vec<(String, String)>>,
+        default: bool,
+    }
+
+    impl ScriptedWallet {
+        fn scripted(outcomes: &[bool]) -> Self {
+            Self {
+                script: Mutex::new(outcomes.iter().copied().collect()),
+                keys: Mutex::new(Vec::new()),
+                usage: Mutex::new(Vec::new()),
+                default: true,
+            }
+        }
+    }
+
+    impl Wallet for ScriptedWallet {
+        fn debit<'a>(
+            &'a self,
+            _sub: &'a str,
+            cost_usd: &'a str,
+            idempotency_key: &'a str,
+            _application_slug: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), GpuAuthError>> + Send + 'a>> {
+            Box::pin(async move {
+                self.keys
+                    .lock()
+                    .expect("keys")
+                    .push(format!("{idempotency_key}={cost_usd}"));
+                let ok = self
+                    .script
+                    .lock()
+                    .expect("script")
+                    .pop_front()
+                    .unwrap_or(self.default);
+                if ok {
+                    Ok(())
+                } else {
+                    Err(GpuAuthError::Status(StatusCode::SERVICE_UNAVAILABLE))
+                }
+            })
+        }
+
+        fn record_usage<'a>(
+            &'a self,
+            _decision_id: &'a str,
+            _resource_id: &'a str,
+            _resource_uri: &'a str,
+            lease_id: &'a str,
+            _provider_sub: &'a str,
+            cost_usd: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), GpuAuthError>> + Send + 'a>> {
+            Box::pin(async move {
+                self.usage
+                    .lock()
+                    .expect("usage")
+                    .push((lease_id.to_owned(), cost_usd.to_owned()));
+                Ok(())
+            })
+        }
+    }
+
+    struct NodeStub {
+        recorded: Arc<std::sync::Mutex<Vec<String>>>,
+        _task: tokio::task::JoinHandle<()>,
+    }
+
+    /// A fake node endpoint on one end of a duplex; records request paths.
+    async fn node_stub() -> (TunnelSender, NodeStub) {
+        let (client, server) = tokio::io::duplex(1024);
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = recorded.clone();
+        let task = tokio::spawn(async move {
+            let service = service_fn(move |request: Request<Incoming>| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock()
+                        .expect("recorded")
+                        .push(request.uri().path().to_string());
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .body(full(Bytes::new()))
+                            .expect("response"),
+                    )
+                }
+            });
+            let _ = http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(server), service)
+                .await;
+        });
+        let (sender, connection) =
+            hyper::client::conn::http2::handshake::<_, TokioIo<_>, ProxyBody>(
+                TokioExecutor::new(),
+                TokioIo::new(client),
+            )
+            .await
+            .expect("handshake");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        (
+            sender,
+            NodeStub {
+                recorded,
+                _task: task,
+            },
+        )
+    }
+
+    async fn test_route() -> (GpuRoute, NodeStub) {
+        let (sender, stub) = node_stub().await;
+        let registry = GpuRegistry::new();
+        let _node = registry.attach(
+            "team-a".to_owned(),
+            "node-1".to_owned(),
+            "owner-sub".to_owned(),
+            vec![GpuDevice {
+                index: 0,
+                name: "GPU".to_owned(),
+                vram_mb: 24_576,
+            }],
+            1,
+            sender,
+        );
+        let limits = GpuLimits {
+            max_per_user: 1,
+            max_queue: 1,
+        };
+        let route = registry
+            .try_acquire("team-a", 1, "consumer-sub", "lease-1", limits)
+            .expect("lease must be granted");
+        // Keep the node registered for the lifetime of the route.
+        std::mem::forget(_node);
+        (route, stub)
+    }
+
+    fn plan(wallet: Arc<ScriptedWallet>, route: GpuRoute) -> BillingPlan {
+        BillingPlan {
+            wallet,
+            consumer: "consumer-sub".to_owned(),
+            application_slug: "demo".to_owned(),
+            decision: Decision {
+                decision: "allow".to_owned(),
+                decision_id: Some("decision-1".to_owned()),
+                application_slug: Some("demo".to_owned()),
+                resource_uri: Some("gpu://team-a".to_owned()),
+                resource_id: Some("res-1".to_owned()),
+            },
+            lease_id: "lease-1".to_owned(),
+            provider_sub: "owner-sub".to_owned(),
+            gpus: 1,
+            route,
+            price: Some(3600.0), // 1 credit per GPU-second
+            billing_tick: Duration::from_millis(20),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transient_debit_failure_does_not_stop_the_job() {
+        let wallet = Arc::new(ScriptedWallet::scripted(&[false]));
+        let (route, stub) = test_route().await;
+        let plan = plan(wallet.clone(), route);
+        let (stop, stopped) = mpsc::channel(1);
+        let task = tokio::spawn(billing(plan, stopped));
+        tokio::time::sleep(Duration::from_millis(2_400)).await;
+        let _ = stop.send(()).await;
+        task.await.expect("billing task");
+        let keys = wallet.keys.lock().expect("keys");
+        assert!(
+            keys.len() >= 2,
+            "expected repeated billing attempts: {keys:?}"
+        );
+        assert_eq!(keys[0], "gpu:lease-1:0-1=1.000000");
+        // The retried window reuses the same idempotency key.
+        assert_eq!(keys[1], "gpu:lease-1:0-1=1.000000");
+        assert!(
+            !stub
+                .recorded
+                .lock()
+                .expect("recorded")
+                .iter()
+                .any(|path| path.ends_with("/cancel")),
+            "a transient failure must not cancel the job"
+        );
+        let usage = wallet.usage.lock().expect("usage");
+        assert_eq!(usage.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn persistent_debit_failure_cancels_the_job() {
+        let wallet = Arc::new(ScriptedWallet::default());
+        wallet
+            .script
+            .lock()
+            .expect("script")
+            .extend(std::iter::repeat_n(false, 8));
+        let (route, stub) = test_route().await;
+        let plan = plan(wallet.clone(), route);
+        let (stop, stopped) = mpsc::channel(1);
+        let task = tokio::spawn(billing(plan, stopped));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if stub
+                .recorded
+                .lock()
+                .expect("recorded")
+                .iter()
+                .any(|path| path == "/_agent/gpu/jobs/lease-1/cancel")
+            {
+                break;
+            }
+            if Instant::now() > deadline {
+                panic!("the job was not cancelled after repeated debit failures");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let _ = stop.send(()).await;
+        task.await.expect("billing task");
+        let keys = wallet.keys.lock().expect("keys");
+        assert!(
+            keys.len() >= 3,
+            "expected at least three attempts: {keys:?}"
+        );
     }
 }

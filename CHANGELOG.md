@@ -3,6 +3,24 @@
 All notable changes to the agent, the GPU node and the relay are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- `reverse-gpu`: a job killed by its timeout no longer leaves the sandbox
+  running — the podman container is removed explicitly when the run future is
+  dropped (`--rm` never ran because `kill_on_drop` only signals the podman
+  process).
+- `reverse-gpu`: when the tunnel to the relay drops, the node now cancels every
+  running job before reconnecting, so the relay — which drops the node and its
+  leases — never re-grants GPUs that a still-running job occupies.
+- `reverse-gpu` image runner: the kernel now writes the result JSON to the
+  sandbox filesystem and the runner reads it back, instead of parsing the
+  kernel's repr of the payload, which produced unparseable frames.
+- Relay: a job whose wallet debit keeps failing (three consecutive ticks) is
+  cancelled and its GPUs released, instead of running on unpaid; a single
+  transient failure no longer stops a job.
+
 ## [0.4.0] - 2026-12-07
 
 ### Added
@@ -19,7 +37,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   attach/pool sync at tunnel open, a pool registry with leases and prices, the
   public `POST /gpu/v1/pools/{slug}/jobs` and `DELETE /gpu/v1/jobs/{id}` routes,
   offline `gpu:execute` verification, wallet `canSpend` and debits, one provider
-  usage record per completed job, and GPU nodes/prices in the signed inventory.
+  usage record per completed paid job (free pools are not billed and record no
+  usage), and GPU nodes/prices in the signed inventory.
 - `reverse-core`: GPU wire types (`GpuInfo`, `GpuJobRequest`, `GpuEvent`,
   `GpuJobSubmission`), `TunnelKind` and the GPU inventory fields.
 
