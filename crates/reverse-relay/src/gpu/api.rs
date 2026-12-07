@@ -251,13 +251,18 @@ async fn submit(
 
     let (stop, stopped) = mpsc::channel(1);
     let streaming = finishing(response.into_body(), stop);
+    let Some(application_slug) = decision.application_slug.clone() else {
+        tracing::error!(pool, %lease_id, "gpu.authorize_allow_without_application");
+        return error_response(
+            StatusCode::BAD_GATEWAY,
+            "authorization_unavailable",
+            "the pool could not be checked",
+        );
+    };
     let plan = BillingPlan {
         state: state.clone(),
         consumer: consumer.sub.clone(),
-        application_slug: decision
-            .application_slug
-            .clone()
-            .unwrap_or_else(|| consumer.client_id.clone()),
+        application_slug,
         decision: decision.clone(),
         lease_id: lease_id.clone(),
         provider_sub: route.node_owner_sub.clone(),
@@ -351,7 +356,7 @@ async fn billing(plan: BillingPlan, mut stopped: mpsc::Receiver<()>) {
         .filter(|price| *price > 0.0);
     let started = Instant::now();
     let mut billed_secs: u64 = 0;
-    let mut total_cost = 0.0_f64;
+    let mut accrued_cost = 0.0_f64;
     let mut carry = 0.0_f64;
     let mut ticker = interval(plan.state.billing_tick);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -366,8 +371,8 @@ async fn billing(plan: BillingPlan, mut stopped: mpsc::Receiver<()>) {
                     billed_secs = next;
                     continue;
                 }
+                accrued_cost += amount;
                 if debit(&plan, next, amount).await {
-                    total_cost += amount;
                     carry = 0.0;
                     billed_secs = next;
                 }
@@ -377,15 +382,16 @@ async fn billing(plan: BillingPlan, mut stopped: mpsc::Receiver<()>) {
     };
     let (final_target, rest) = charge(&plan, started, billed_secs, price);
     let amount = carry + rest;
-    if amount >= 0.000_001 && debit(&plan, final_target, amount).await {
-        total_cost += amount;
+    if amount >= 0.000_001 {
+        accrued_cost += amount;
+        let _ = debit(&plan, final_target, amount).await;
     }
     billed_secs = final_target;
     if !normal {
         cancel_node(&plan).await;
     }
-    if total_cost > 0.0 {
-        record_usage(&plan, total_cost).await;
+    if accrued_cost > 0.0 {
+        record_usage(&plan, accrued_cost).await;
     }
     tracing::info!(
         lease = %plan.lease_id,

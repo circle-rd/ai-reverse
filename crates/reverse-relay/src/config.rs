@@ -170,6 +170,14 @@ impl Config {
             None => (env.required_secret("RELAY_LITELLM_MASTER_KEY")?, true),
         };
 
+        let inventory = inventory_config(env)?;
+        let gpu = gpu_config(env)?;
+        if gpu.is_some() && inventory.is_none() {
+            return Err(ConfigError::invalid(
+                "RELAY_INVENTORY_URL",
+                "GPU sharing requires the inventory channel so pool prices are published",
+            ));
+        }
         Ok(Self {
             tunnel_listen: socket_addr(env, "RELAY_TUNNEL_LISTEN")?,
             api_listen: socket_addr(env, "RELAY_API_LISTEN")?,
@@ -183,7 +191,7 @@ impl Config {
             auth_audience,
             auth_scope,
             gpu_scope,
-            gpu: gpu_config(env)?,
+            gpu,
             litellm_provider: provider(env)?,
             models_poll,
             deregister_grace,
@@ -206,7 +214,7 @@ impl Config {
             auth_lockout: env.duration_secs("RELAY_AUTH_LOCKOUT_SECS", 60)?,
             trust_forwarded_for: env.flag("RELAY_TRUST_FORWARDED_FOR")?,
             catalogue: catalogue_credentials(env)?,
-            inventory: inventory_config(env)?,
+            inventory,
         })
     }
 }
@@ -608,12 +616,31 @@ mod tests {
     }
 
     #[test]
+    fn gpu_requires_the_inventory_channel() {
+        let mut pairs = BASE.to_vec();
+        pairs.extend([
+            ("RELAY_GPU_CLIENT_ID", "reverse-relay"),
+            ("RELAY_GPU_CLIENT_SECRET", "secret"),
+            ("RELAY_INVENTORY_URL", "http://127.0.0.1:9001"),
+            ("RELAY_INVENTORY_SECRET", "secret"),
+        ]);
+        assert!(load(&pairs).is_err());
+        pairs.extend([
+            ("RELAY_INVENTORY_URL", "http://127.0.0.1:9001"),
+            ("RELAY_INVENTORY_SECRET", "secret"),
+        ]);
+        assert!(load(&pairs).is_ok());
+    }
+
+    #[test]
     fn gpu_is_off_by_default_and_complete_when_on() {
         assert!(load(&BASE).unwrap().gpu.is_none());
         let mut pairs = BASE.to_vec();
         pairs.extend([
             ("RELAY_GPU_CLIENT_ID", "reverse-relay"),
             ("RELAY_GPU_CLIENT_SECRET", "secret"),
+            ("RELAY_INVENTORY_URL", "http://127.0.0.1:9001"),
+            ("RELAY_INVENTORY_SECRET", "secret"),
         ]);
         let cfg = load(&pairs).unwrap();
         let gpu = cfg.gpu.unwrap();

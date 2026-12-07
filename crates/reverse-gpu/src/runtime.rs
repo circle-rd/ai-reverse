@@ -40,6 +40,7 @@ impl JobRuntime for FakeRuntime {
                     }
                 }
             }
+            let _ = events.send(GpuEvent::Started { lease_secs: 0 }).await;
             let _ = events
                 .send(GpuEvent::Stdout {
                     text: format!("fake runtime: {} GPU(s)\n", spec.gpu_indexes.len()),
@@ -125,6 +126,7 @@ impl JobRuntime for PodmanRuntime {
                 .kill_on_drop(true)
                 .spawn()
                 .map_err(|error| RuntimeError::Spawn(error.to_string()))?;
+            let _ = events.send(GpuEvent::Started { lease_secs: 0 }).await;
             let payload = payload(&spec)?;
             if let Some(mut stdin) = child.stdin.take() {
                 stdin

@@ -28,7 +28,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `reverse-agent`: the device flow and tunnel are generic over a `NodeConfig` and
   a `TunnelHandler` (`tunnel::run_with`), so the GPU node reuses them without
   copying the connection loop. The agent path is unchanged.
-- `serde_json` updated to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
 
 ### Security
 

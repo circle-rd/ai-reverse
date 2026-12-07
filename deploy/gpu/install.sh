@@ -62,13 +62,14 @@ done
 
 [ -n "$TEAM" ] || die "--team is required"
 [ -n "$IMAGE" ] || die "--image is required"
-case "$IMAGE" in
-    *@sha256:*) ;;
-    *) die "--image must be pinned by digest (image@sha256:<64 hex>)" ;;
-esac
-[ -x "$BINARY" ] || die "binary not found: $BINARY (build with cargo build --release -p reverse-gpu)"
+if [[ ! "$IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*@sha256:[0-9a-f]{64}$ ]]; then
+    die "--image must be a pinned image reference (image@sha256:<64 lowercase hex>)"
+fi
+[ "$(id -u)" -ne 0 ] || die "run as your own user, not as root"
+[ -x "$BINARY" ] || die "binary not found: $BINARY (build with cargo build --release --locked -p reverse-gpu)"
 command -v podman >/dev/null 2>&1 || die "rootless Podman is required"
-podman info >/dev/null 2>&1 || die "podman is installed but not usable by this user"
+[ "$(podman info --format '{{.Host.Security.rootless}}' 2>/dev/null)" = "true" ] || \
+    die "podman does not report itself rootless for this user"
 
 run() {
     if [ "$DRY_RUN" -eq 1 ]; then
@@ -80,7 +81,13 @@ run() {
 
 run mkdir -p "$BIN_DIR" "$CONF_DIR" "$DATA_DIR" "$UNIT_DIR"
 run install -m 755 "$BINARY" "$BIN_DIR/reverse-gpu"
-run install -m 644 "$(dirname "$0")/reverse-gpu.service" "$UNIT_DIR/reverse-gpu.service"
+UNIT_DST="$UNIT_DIR/reverse-gpu.service"
+if [ "$DRY_RUN" -eq 1 ]; then
+    printf '+ render %s -> %s\n' "$(dirname "$0")/reverse-gpu.service" "$UNIT_DST"
+else
+    sed "s|@BIN_DIR@|$BIN_DIR|g" "$(dirname "$0")/reverse-gpu.service" > "$UNIT_DST"
+    chmod 644 "$UNIT_DST"
+fi
 
 if [ -f "$CONF_DIR/env" ]; then
     say "keeping existing $CONF_DIR/env"
@@ -106,6 +113,9 @@ fi
 
 run systemctl --user daemon-reload
 run systemctl --user enable --now reverse-gpu
+if [ "$DRY_RUN" -eq 0 ]; then
+    loginctl enable-linger "$USER" || say "warning: enable lingering with: sudo loginctl enable-linger $USER"
+fi
 
 say ""
 say "reverse-gpu is installed."

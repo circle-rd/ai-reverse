@@ -7,17 +7,13 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=%h/.config/reverse-gpu/env
-ExecStart=%h/.local/bin/reverse-gpu
+ExecStart=@BIN_DIR@/reverse-gpu
 Restart=always
 RestartSec=5
 PrivateTmp=true
-ProtectSystem=strict
-ProtectHome=read-only
-# Rootless Podman needs its storage and runtime under the user's home and /run/user;
-# the job container applies NoNewPrivileges itself.
-ReadWritePaths=%h/.local/share/reverse-gpu %h/.local/share/containers %h/.config/containers /run/user/%U
-# Rootless Podman needs an unprivileged user namespace; the node never mounts a
-# runtime socket into itself and never runs a job container with a host mount.
+ProtectSystem=full
+ProtectHome=false
+PrivateUsers=false
 LimitNOFILE=65536
 
 [Install]

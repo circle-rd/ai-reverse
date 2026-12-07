@@ -190,7 +190,6 @@ async fn run_job(
     done: StdArc<Notify>,
 ) {
     let started = Instant::now();
-    send(&events, GpuEvent::Started { lease_secs: 0 }).await;
     let outcome = tokio::time::timeout(
         spec.timeout,
         runtime.run(spec.clone(), events.clone(), cancel.clone()),
@@ -270,6 +269,7 @@ mod tests {
             let cancel_seen = self.cancel_seen.clone();
             let hang = self.hang;
             Box::pin(async move {
+                let _ = events.send(GpuEvent::Started { lease_secs: 0 }).await;
                 let _ = events
                     .send(GpuEvent::Stdout {
                         text: "ok".to_owned(),
