@@ -102,11 +102,14 @@ async fn fetch_info(
             response.status()
         )));
     }
-    let body = Limited::new(response.into_body(), MAX_INFO_BYTES)
-        .collect()
-        .await
-        .map_err(|_| TunnelError::Gpu("the pool probe body is unreadable or too large".to_owned()))?
-        .to_bytes();
+    let body = tokio::time::timeout(
+        INFO_TIMEOUT,
+        Limited::new(response.into_body(), MAX_INFO_BYTES).collect(),
+    )
+    .await
+    .map_err(|_| TunnelError::Gpu("the node did not finish the pool probe".to_owned()))?
+    .map_err(|_| TunnelError::Gpu("the pool probe body is unreadable or too large".to_owned()))?
+    .to_bytes();
     serde_json::from_slice(&body)
         .map_err(|_| TunnelError::Gpu("the pool probe is not valid JSON".to_owned()))
 }

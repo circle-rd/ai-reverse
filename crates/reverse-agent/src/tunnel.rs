@@ -91,15 +91,12 @@ pub async fn run_with<H: TunnelHandler>(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), TunnelError> {
     let tls = if config.relay.scheme() == &http::uri::Scheme::HTTPS {
-        Some(
-            tls::connector()
-                .map_err(|error| TunnelError::Startup(format!("tls setup failed: {error}")))?,
-        )
+        Some(tls::connector().map_err(|error| TunnelError::Startup(Box::new(error)))?)
     } else {
         None
     };
     let mut session = auth::Session::from_settings(&config.auth)
-        .map_err(|error| TunnelError::Startup(format!("auth setup failed: {error}")))?;
+        .map_err(|error| TunnelError::Startup(Box::new(error)))?;
     session.load();
 
     let mut delay = config.reconnect_min;

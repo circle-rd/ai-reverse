@@ -128,5 +128,5 @@ pub enum TunnelError {
     Serve(#[source] hyper::Error),
     /// The node could not set up its identity or TLS.
     #[error("node startup failed: {0}")]
-    Startup(String),
+    Startup(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
