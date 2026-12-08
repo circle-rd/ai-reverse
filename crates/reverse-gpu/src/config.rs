@@ -5,10 +5,13 @@ use std::time::Duration;
 
 use reverse_agent::node::{AuthSettings, NodeConfig};
 use reverse_core::config::{BaseUrl, ConfigError, Env};
+use reverse_core::wire::{GPU_MAX_ARGS_BYTES, valid_pool_slug};
 
 const DEFAULT_MAX_JOBS: u32 = 2;
-const DEFAULT_MAX_JOB_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_MAX_CODE_BYTES: usize = 4 * 1024 * 1024;
+/// Base64 expands 3 bytes into 4; plus the code and a small envelope margin.
+const DEFAULT_MAX_JOB_BYTES: usize =
+    GPU_MAX_ARGS_BYTES.div_ceil(3) * 4 + DEFAULT_MAX_CODE_BYTES + 64 * 1024;
 const DEFAULT_MAX_TIMEOUT_SECS: u64 = 3600;
 const DEFAULT_CREDENTIAL_FILE: &str = "/var/lib/reverse-gpu/credential";
 const DEFAULT_MEMORY_MB: u64 = 16384;
@@ -100,10 +103,23 @@ impl GpuConfig {
         let scope = env
             .optional("GPU_AUTH_SCOPE")?
             .unwrap_or_else(|| DEFAULT_SCOPE.to_owned());
-        if scope.is_empty() || !scope.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
+        let tokens: Vec<&str> = scope.split_ascii_whitespace().collect();
+        if tokens.is_empty() || scope.bytes().any(|b| !(b == b' ' || b.is_ascii_graphic())) {
             return Err(ConfigError::invalid(
                 "GPU_AUTH_SCOPE",
                 "expected space-separated scope tokens",
+            ));
+        }
+        if !tokens.contains(&"gpu:serve") {
+            return Err(ConfigError::invalid(
+                "GPU_AUTH_SCOPE",
+                "the scope list must contain gpu:serve for the GPU tunnel",
+            ));
+        }
+        if tokens.contains(&"tunnel:serve") {
+            return Err(ConfigError::invalid(
+                "GPU_AUTH_SCOPE",
+                "the scope list must not contain tunnel:serve; GPU nodes serve their own tunnel only",
             ));
         }
 
@@ -207,11 +223,18 @@ impl GpuConfig {
                 reconnect_max,
             },
         };
-        if config.memory_mb == 0 || config.cpus == 0 || config.pids == 0 || config.tmpfs_mb == 0 {
-            return Err(ConfigError::invalid(
-                "GPU_MEMORY_MB",
-                "container limits must be greater than zero",
-            ));
+        for (key, is_zero) in [
+            ("GPU_MEMORY_MB", config.memory_mb == 0),
+            ("GPU_CPUS", config.cpus == 0),
+            ("GPU_PIDS", config.pids == 0),
+            ("GPU_TMPFS_MB", config.tmpfs_mb == 0),
+        ] {
+            if is_zero {
+                return Err(ConfigError::invalid(
+                    key,
+                    "container limits must be greater than zero",
+                ));
+            }
         }
         Ok(config)
     }
@@ -220,13 +243,7 @@ impl GpuConfig {
 /// A team slug: exactly the GPU pool locator grammar.
 #[must_use]
 pub fn valid_slug(slug: &str) -> bool {
-    let mut bytes = slug.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    slug.len() <= 63
-        && (first.is_ascii_lowercase() || first.is_ascii_digit())
-        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    valid_pool_slug(slug)
 }
 
 /// Whether `image` carries an immutable `@sha256:` digest.

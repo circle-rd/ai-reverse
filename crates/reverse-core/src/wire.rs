@@ -377,84 +377,170 @@ pub enum GpuRequestError {
 /// Checks the outer `[positional, keyword]` shape without decoding nested
 /// values, so arbitrary-size integers and deep structures reach Python intact.
 fn args_pair_shape(bytes: &[u8]) -> bool {
-    let mut index = 0;
-    let skip = |index: &mut usize| {
-        while bytes.get(*index).is_some_and(u8::is_ascii_whitespace) {
-            *index += 1;
-        }
-    };
-    skip(&mut index);
-    if bytes.get(index) != Some(&b'[') {
+    let mut index = skip_ws(bytes, 0);
+    if bytes.get(index) != Some(&b'[') || bytes.get(skip_ws(bytes, index + 1)) != Some(&b'[') {
         return false;
     }
-    index += 1;
-    skip(&mut index);
-    if bytes.get(index) != Some(&b'[') {
-        return false;
-    }
-    let Some(next) = skip_value(bytes, index) else {
+    let Some(after_args) = json_value(bytes, index + 1, 0) else {
         return false;
     };
-    index = next;
-    skip(&mut index);
+    index = skip_ws(bytes, after_args);
     if bytes.get(index) != Some(&b',') {
         return false;
     }
-    index += 1;
-    skip(&mut index);
+    index = skip_ws(bytes, index + 1);
     if bytes.get(index) != Some(&b'{') {
         return false;
     }
-    let Some(next) = skip_value(bytes, index) else {
+    let Some(after_kwargs) = json_value(bytes, index, 0) else {
         return false;
     };
-    index = next;
-    skip(&mut index);
-    bytes.get(index) == Some(&b']') && {
+    index = skip_ws(bytes, after_kwargs);
+    if bytes.get(index) != Some(&b']') {
+        return false;
+    }
+    index = skip_ws(bytes, index + 1);
+    index == bytes.len()
+}
+
+/// Skips ASCII JSON whitespace; returns the index past it.
+fn skip_ws(bytes: &[u8], mut index: usize) -> usize {
+    while matches!(bytes.get(index), Some(b' ' | b'\t' | b'\n' | b'\r')) {
         index += 1;
-        skip(&mut index);
-        index == bytes.len()
+    }
+    index
+}
+
+const MAX_JSON_DEPTH: u32 = 128;
+
+/// Parses one JSON value and returns the index after it.
+fn json_value(bytes: &[u8], start: usize, depth: u32) -> Option<usize> {
+    if depth > MAX_JSON_DEPTH {
+        return None;
+    }
+    let index = skip_ws(bytes, start);
+    match bytes.get(index)? {
+        b'"' => json_string(bytes, index),
+        b'[' => json_array(bytes, index, depth),
+        b'{' => json_object(bytes, index, depth),
+        b't' => literal(bytes, index, b"true"),
+        b'f' => literal(bytes, index, b"false"),
+        b'n' => literal(bytes, index, b"null"),
+        b'-' | b'0'..=b'9' => json_number(bytes, index),
+        _ => None,
     }
 }
 
-/// Skips one JSON value without interpreting it; returns the index after it.
-fn skip_value(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut depth = 0_i32;
-    let mut index = start;
-    let mut in_string = false;
-    let mut escaped = false;
-    while let Some(&byte) = bytes.get(index) {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
-        } else {
-            match byte {
-                b'"' => in_string = true,
-                b'[' | b'{' => depth += 1,
-                b']' | b'}' => {
-                    if depth == 0 {
-                        return (index > start).then_some(index);
+fn literal(bytes: &[u8], index: usize, word: &[u8]) -> Option<usize> {
+    bytes
+        .get(index..index + word.len())
+        .is_some_and(|slice| slice == word)
+        .then_some(index + word.len())
+}
+
+fn json_string(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut index = start + 1;
+    loop {
+        let byte = *bytes.get(index)?;
+        match byte {
+            b'"' => return Some(index + 1),
+            b'\\' => {
+                index += 1;
+                match bytes.get(index)? {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => index += 1,
+                    b'u' => {
+                        let hex = bytes.get(index + 1..index + 5)?;
+                        if !hex.iter().all(u8::is_ascii_hexdigit) {
+                            return None;
+                        }
+                        index += 5;
                     }
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(index + 1);
-                    }
+                    _ => return None,
                 }
-                b',' if depth == 0 => return (index > start).then_some(index),
-                b' ' | b'\n' | b'\r' | b'\t' if depth == 0 => {
-                    return (index > start).then_some(index);
-                }
-                _ => {}
             }
+            0x00..=0x1f => return None,
+            _ => index += 1,
         }
+    }
+}
+
+fn json_number(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut index = start;
+    if bytes.get(index) == Some(&b'-') {
         index += 1;
     }
-    (depth == 0 && !in_string && index > start).then_some(index)
+    let digits = index;
+    while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+        index += 1;
+    }
+    if index == digits {
+        return None;
+    }
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let fraction = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        if index == fraction {
+            return None;
+        }
+    }
+    if matches!(bytes.get(index), Some(b'e' | b'E')) {
+        index += 1;
+        if matches!(bytes.get(index), Some(b'+' | b'-')) {
+            index += 1;
+        }
+        let exponent = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        if index == exponent {
+            return None;
+        }
+    }
+    Some(index)
+}
+
+fn json_array(bytes: &[u8], start: usize, depth: u32) -> Option<usize> {
+    let mut index = skip_ws(bytes, start + 1);
+    if bytes.get(index) == Some(&b']') {
+        return Some(index + 1);
+    }
+    loop {
+        index = json_value(bytes, index, depth + 1)?;
+        index = skip_ws(bytes, index);
+        match bytes.get(index) {
+            Some(b',') => index = skip_ws(bytes, index + 1),
+            Some(b']') => return Some(index + 1),
+            _ => return None,
+        }
+    }
+}
+
+fn json_object(bytes: &[u8], start: usize, depth: u32) -> Option<usize> {
+    let mut index = skip_ws(bytes, start + 1);
+    if bytes.get(index) == Some(&b'}') {
+        return Some(index + 1);
+    }
+    loop {
+        index = skip_ws(bytes, index);
+        if bytes.get(index) != Some(&b'"') {
+            return None;
+        }
+        index = json_string(bytes, index)?;
+        index = skip_ws(bytes, index);
+        if bytes.get(index) != Some(&b':') {
+            return None;
+        }
+        index = json_value(bytes, index + 1, depth + 1)?;
+        index = skip_ws(bytes, index);
+        match bytes.get(index) {
+            Some(b',') => index = skip_ws(bytes, index + 1),
+            Some(b'}') => return Some(index + 1),
+            _ => return None,
+        }
+    }
 }
 
 fn valid_lease_id(id: &str) -> bool {
@@ -554,6 +640,42 @@ pub enum GpuEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shape(input: &str) -> bool {
+        args_pair_shape(input.as_bytes())
+    }
+
+    #[test]
+    fn the_pair_shape_accepts_valid_arguments() {
+        assert!(shape("[[], {}]"));
+        assert!(shape(
+            r#"[[1, "two", null, true, 2.5e3, {"k": [1, 2, {"n": null}]}], {"a": [true, false], "b": {}}]"#
+        ));
+        assert!(shape(r#"[ [ 1 ] , { } ]"#));
+        assert!(shape(r#"[["a\u0041b"], {}]"#));
+    }
+
+    #[test]
+    fn the_pair_shape_rejects_malformed_arguments() {
+        assert!(!shape("[[}, {}]"));
+        assert!(!shape("[[1 2], {}]"));
+        assert!(!shape("[[1,],{}]"));
+        assert!(!shape("[[1,], ]"));
+        assert!(!shape("[{}, {}]"));
+        assert!(!shape("[[], []]"));
+        assert!(!shape("[[1], "));
+        assert!(!shape("[[1], {}] trailing"));
+        assert!(!shape("[[01x], {}]"));
+        assert!(!shape("[[\"unterminated], {}]"));
+        assert!(!shape(""));
+        assert!(!shape("[]"));
+    }
+
+    #[test]
+    fn the_pair_shape_bounds_nesting() {
+        let deep = format!("[{}{}], {}]", "[".repeat(200), "]".repeat(200), "{}");
+        assert!(!shape(&deep));
+    }
 
     #[test]
     fn snapshot_uses_camel_case_on_the_wire() {

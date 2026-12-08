@@ -30,6 +30,9 @@ pub enum RunError {
     /// The tunnel could not start or ended with an error.
     #[error(transparent)]
     Tunnel(#[from] TunnelError),
+    /// The device probe task itself crashed.
+    #[error("the GPU probe task crashed: {0}")]
+    Probe(String),
 }
 
 /// Runs the GPU node until `shutdown` flips to `true`.
@@ -39,12 +42,10 @@ pub async fn run(config: GpuConfig, shutdown: watch::Receiver<bool>) -> Result<(
         config.max_jobs,
         config.allowed_indexes.clone(),
     );
-    let info = tokio::task::spawn_blocking(move || {
-        info::probe(&probe_config.0, probe_config.1, &probe_config.2)
-    })
-    .await
-    .map_err(|_| RunError::Info(info::GpuInfoError::Driver))?
-    .map(Arc::new)?;
+    let info = info::probe(&probe_config.0, probe_config.1, &probe_config.2)
+        .await
+        .map(Arc::new)
+        .map_err(RunError::Info)?;
     let runtime: Arc<dyn JobRuntime> = match config.runtime {
         config::RuntimeKind::Podman => Arc::new(PodmanRuntime::new(
             config.image.clone(),

@@ -399,7 +399,10 @@ fn wallet_url(base: &str, sub: &str, suffix: Option<&str>) -> Result<String, Gpu
 fn is_loopback(host: Option<&str>) -> bool {
     match host {
         Some("localhost") => true,
+        // `Url::host_str()` keeps the brackets on IPv6 literals.
         Some(host) => host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
             .parse::<std::net::IpAddr>()
             .is_ok_and(|address| address.is_loopback()),
         None => false,
@@ -447,6 +450,16 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_detection_handles_ipv4_ipv6_and_localhost() {
+        assert!(is_loopback(Some("localhost")));
+        assert!(is_loopback(Some("127.0.0.1")));
+        assert!(is_loopback(Some("[::1]")));
+        assert!(!is_loopback(Some("relay.example.com")));
+        assert!(!is_loopback(Some("[::2]")));
+        assert!(!is_loopback(None));
+    }
 
     #[test]
     fn the_usage_request_id_is_the_sha256_of_the_lease() {

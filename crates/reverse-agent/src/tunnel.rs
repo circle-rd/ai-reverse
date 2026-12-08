@@ -35,6 +35,8 @@ use crate::tls;
 const STABLE_AFTER: Duration = Duration::from_secs(10);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound for draining in-flight streams after a shutdown request.
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_STREAMS: u32 = 256;
 
 /// What one HTTP/2 stream through the tunnel is served by.
@@ -296,7 +298,7 @@ async fn serve<H: TunnelHandler>(
         result = connection.as_mut() => result.map_err(TunnelError::Serve),
         () = triggered(&mut shutdown) => {
             connection.as_mut().graceful_shutdown();
-            match tokio::time::timeout(Duration::from_secs(5), connection.as_mut()).await {
+            match tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, connection.as_mut()).await {
                 Ok(result) => result.map_err(TunnelError::Serve),
                 Err(_) => Ok(()),
             }

@@ -158,10 +158,19 @@ impl Config {
         let gpu_scope = env
             .optional("RELAY_GPU_SCOPE")?
             .unwrap_or_else(|| DEFAULT_GPU_SCOPE.to_owned());
-        if gpu_scope.is_empty() || !gpu_scope.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
+        if gpu_scope.is_empty()
+            || gpu_scope.split(' ').count() != 1
+            || !gpu_scope.bytes().all(|b| b.is_ascii_graphic())
+        {
             return Err(ConfigError::invalid(
                 "RELAY_GPU_SCOPE",
-                "expected one or more scope tokens",
+                "expected a single scope token",
+            ));
+        }
+        if gpu_scope == auth_scope {
+            return Err(ConfigError::invalid(
+                "RELAY_GPU_SCOPE",
+                "must differ from RELAY_AUTH_SCOPE; a node serving both kinds of tunnel would be ambiguous",
             ));
         }
 
@@ -562,6 +571,21 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn the_gpu_scope_must_be_a_single_token_different_from_the_model_scope() {
+        let mut pairs = BASE.to_vec();
+        pairs.push(("RELAY_GPU_SCOPE", "gpu:serve gpu:execute"));
+        assert!(load(&pairs).is_err());
+
+        let mut pairs = BASE.to_vec();
+        pairs.push(("RELAY_GPU_SCOPE", "tunnel:serve"));
+        assert!(load(&pairs).is_err());
+
+        let mut pairs = BASE.to_vec();
+        pairs.push(("RELAY_GPU_SCOPE", "gpu:serve"));
+        assert!(load(&pairs).is_ok());
     }
 
     #[test]

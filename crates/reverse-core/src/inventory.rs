@@ -25,10 +25,10 @@ pub enum SettingsError {
     Slots,
 }
 
-/// US dollars per million tokens, as the plain decimal string the owner typed.
+/// US dollars, as the plain decimal string the owner typed.
 ///
-/// Kept as a string so it round-trips exactly and is compared exactly; only the value sent to
-/// LiteLLM is a float.
+/// Per million tokens for model prices, per GPU-hour for GPU pool prices. Kept as a string so
+/// it round-trips exactly and is compared exactly; only the value sent to LiteLLM is a float.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Price(String);
@@ -135,9 +135,9 @@ pub struct ModelSettingsEntry {
 pub struct InventoryAnswer {
     /// The settings to apply.
     pub settings: Vec<ModelSettingsEntry>,
-    /// The GPU pool prices, one per team.
+    /// The GPU pool prices, one per team; absent means the GPU settings stay untouched.
     #[serde(default)]
-    pub gpu_settings: Vec<GpuSettings>,
+    pub gpu_settings: Option<Vec<GpuSettings>>,
 }
 
 /// What a team charges for its pool.
@@ -261,6 +261,69 @@ mod tests {
         ] {
             assert!(Price::parse(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn gpu_settings_default_max_gpus_and_round_trip_in_camel_case() {
+        let json =
+            r#"{"settings":[],"gpuSettings":[{"teamSlug":"team-a","priceUsdPerGpuHour":"0.50"}]}"#;
+        let answer: InventoryAnswer = serde_json::from_str(json).unwrap();
+        let gpu = &answer.gpu_settings.as_ref().unwrap()[0];
+        assert_eq!(gpu.max_gpus, 8);
+        let out = serde_json::to_string(answer.gpu_settings.as_ref().unwrap()).unwrap();
+        assert!(out.contains("\"maxGpus\":8"));
+        assert!(out.contains("\"teamSlug\":\"team-a\""));
+        assert!(out.contains("\"priceUsdPerGpuHour\":\"0.50\""));
+    }
+
+    #[test]
+    fn an_answer_without_gpu_settings_deserializes_to_none() {
+        let answer: InventoryAnswer = serde_json::from_str(r#"{"settings":[]}"#).unwrap();
+        assert_eq!(answer.gpu_settings, None);
+    }
+
+    #[test]
+    fn a_snapshot_without_gpu_nodes_omits_the_key() {
+        let snapshot = InventorySnapshot {
+            relay_id: "relay-1".to_owned(),
+            generated_at: 1,
+            nodes: Vec::new(),
+            gpu_nodes: Vec::new(),
+        };
+        let out = serde_json::to_string(&snapshot).unwrap();
+        assert!(!out.contains("gpuNodes"));
+    }
+
+    #[test]
+    fn gpu_nodes_round_trip_in_camel_case() {
+        let snapshot = InventorySnapshot {
+            relay_id: "relay-1".to_owned(),
+            generated_at: 42,
+            nodes: Vec::new(),
+            gpu_nodes: vec![InventoryGpuNode {
+                node_id: "node-1".to_owned(),
+                owner_sub: "owner".to_owned(),
+                team_slug: "team-a".to_owned(),
+                gpus: vec![GpuDevice {
+                    index: 0,
+                    name: "GPU".to_owned(),
+                    vram_mb: 24_576,
+                }],
+                max_jobs: 2,
+                leases: vec![InventoryGpuLease {
+                    lease_id: "lease-1".to_owned(),
+                    owner_sub: "consumer".to_owned(),
+                    gpus: vec![0],
+                }],
+            }],
+        };
+        let out = serde_json::to_string(&snapshot).unwrap();
+        assert!(out.contains("\"gpuNodes\""));
+        assert!(out.contains("\"maxJobs\":2"));
+        assert!(out.contains("\"leaseId\":\"lease-1\""));
+        assert!(out.contains("\"teamSlug\":\"team-a\""));
+        let decoded: InventorySnapshot = serde_json::from_str(&out).unwrap();
+        assert_eq!(decoded, snapshot);
     }
 
     #[test]

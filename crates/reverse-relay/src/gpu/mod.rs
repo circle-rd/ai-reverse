@@ -2,7 +2,9 @@
 
 pub mod api;
 pub mod authz;
+pub(crate) mod billing;
 pub mod registry;
+mod settings;
 pub mod tunnel;
 
 use std::sync::Arc;

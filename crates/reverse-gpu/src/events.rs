@@ -34,8 +34,11 @@ pub fn encode(event: &GpuEvent) -> Vec<u8> {
     }
 }
 
-/// Streams encoded events as an `application/x-ndjson` body. Dropping the body
-/// drops the receiver, which ends the producer.
+/// Streams encoded events as an `application/x-ndjson` body.
+///
+/// Dropping the body drops the receiver; that alone does not stop the sandbox.
+/// The job keeps running on its GPU until the sandbox exits or the runner is
+/// told to cancel; see `jobs::JobManager`.
 #[must_use]
 pub fn body(events: mpsc::Receiver<GpuEvent>) -> ProxyBody {
     let frames = stream::unfold(events, |mut events| async move {

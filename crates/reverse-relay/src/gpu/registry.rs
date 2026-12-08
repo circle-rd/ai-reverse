@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use hyper::client::conn::http2::SendRequest;
 use reverse_core::body::ProxyBody;
-use reverse_core::inventory::{GpuSettings, InventoryGpuLease, InventoryGpuNode};
 use reverse_core::wire::GpuDevice;
 use tokio::sync::Notify;
 
@@ -37,42 +36,47 @@ pub struct LeaseInfo {
     pub owner_sub: String,
     /// Devices held.
     pub gpus: Vec<u32>,
+    /// When the lease was granted; used to retire leases whose job died with
+    /// its node without the relay ever being told.
+    pub leased_at: std::time::Instant,
 }
 
-struct Node {
-    generation: u64,
-    replaced: Arc<Notify>,
-    node_id: String,
-    owner_sub: String,
-    gpus: Vec<GpuDevice>,
-    max_jobs: u32,
-    sender: TunnelSender,
-    leases: BTreeMap<String, LeaseInfo>,
-    last_used: u64,
+pub(super) struct Node {
+    pub(super) generation: u64,
+    pub(super) replaced: Arc<Notify>,
+    pub(super) node_id: String,
+    pub(super) owner_sub: String,
+    pub(super) gpus: Vec<GpuDevice>,
+    pub(super) max_jobs: u32,
+    pub(super) sender: TunnelSender,
+    pub(super) leases: BTreeMap<String, LeaseInfo>,
+    pub(super) last_used: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct PoolSettings {
-    price: String,
-    max_gpus: u32,
+pub(super) struct PoolSettings {
+    pub(super) price: String,
+    pub(super) max_gpus: u32,
 }
 
 #[derive(Default)]
-struct Inner {
-    next_generation: u64,
-    next_use: u64,
-    teams: HashMap<String, Vec<Node>>,
-    settings: BTreeMap<String, PoolSettings>,
-    active_by_user: HashMap<String, usize>,
-    queued: HashMap<String, usize>,
+pub(super) struct Inner {
+    pub(super) next_generation: u64,
+    pub(super) next_use: u64,
+    pub(super) teams: HashMap<String, Vec<Node>>,
+    pub(super) settings: BTreeMap<String, PoolSettings>,
+    pub(super) active_by_user: HashMap<String, usize>,
+    pub(super) queued: HashMap<String, usize>,
 }
 
 /// Shared state of every GPU tunnel.
-#[derive(Default)]
 pub struct GpuRegistry {
-    inner: Mutex<Inner>,
-    changed: Notify,
-    inventory_changed: Notify,
+    pub(super) inner: Mutex<Inner>,
+    pub(super) changed: Notify,
+    pub(super) inventory_changed: Notify,
+    /// How long a lease may outlive its job; a reconnected node's leftover
+    /// leases are released after this bound.
+    pub(super) lease_ttl: std::time::Duration,
 }
 
 /// A node that can take the job, with the devices it granted.
@@ -120,19 +124,12 @@ pub enum AcquireError {
 pub struct LeaseGuard {
     registry: Arc<GpuRegistry>,
     team_slug: String,
-    node_id: String,
     lease_id: String,
-    generation: u64,
 }
 
 impl Drop for LeaseGuard {
     fn drop(&mut self) {
-        self.registry.release(
-            &self.team_slug,
-            &self.node_id,
-            &self.lease_id,
-            self.generation,
-        );
+        self.registry.release(&self.team_slug, &self.lease_id);
     }
 }
 
@@ -178,13 +175,19 @@ impl Drop for QueueSlot {
 }
 
 impl GpuRegistry {
-    /// An empty registry.
+    /// An empty registry. `lease_ttl` bounds how long a lease may outlive its
+    /// job; use twice the lease cap plus the relay-side shutdown margin.
     #[must_use]
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
+    pub fn new(lease_ttl: std::time::Duration) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(Inner::default()),
+            changed: Notify::new(),
+            inventory_changed: Notify::new(),
+            lease_ttl,
+        })
     }
 
-    fn lock(&self) -> MutexGuard<'_, Inner> {
+    pub(super) fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().expect("gpu registry lock poisoned")
     }
 
@@ -207,6 +210,13 @@ impl GpuRegistry {
             .iter()
             .position(|node| node.node_id == node_id)
             .map(|index| nodes.swap_remove(index));
+        let (leases, replaced_notify) = match previous {
+            Some(old) => {
+                tracing::info!(team = %team_slug, node_id = %node_id, leases = old.leases.len(), "gpu.node_replaced_leases_retained");
+                (old.leases, Some(old.replaced))
+            }
+            None => (BTreeMap::new(), None),
+        };
         nodes.push(Node {
             generation,
             replaced: replaced.clone(),
@@ -215,18 +225,12 @@ impl GpuRegistry {
             gpus,
             max_jobs,
             sender,
-            leases: BTreeMap::new(),
+            leases,
             last_used: 0,
         });
         drop(inner);
-        if let Some(old) = previous {
-            tracing::info!(team = %team_slug, node_id = %node_id, "gpu.node_replaced");
-            old.replaced.notify_one();
-            if let Ok(mut inner) = self.inner.lock() {
-                for lease in old.leases.values() {
-                    decrement(&mut inner, &lease.owner_sub);
-                }
-            }
+        if let Some(old) = replaced_notify {
+            old.notify_one();
         }
         self.changed.notify_waiters();
         self.inventory_changed.notify_one();
@@ -321,6 +325,7 @@ impl GpuRegistry {
         limits: GpuLimits,
     ) -> Result<GpuRoute, AcquireError> {
         let mut inner = self.lock();
+        purge_expired(&mut inner, self.lease_ttl);
         if inner.active_by_user.get(owner_sub).copied().unwrap_or(0) >= limits.max_per_user {
             return Err(AcquireError::PerUserLimit);
         }
@@ -362,7 +367,7 @@ impl GpuRegistry {
                 node.sender.clone(),
             )
         };
-        let (index, indexes, generation, node_id, node_owner_sub, sender) = picked;
+        let (index, indexes, _generation, node_id, node_owner_sub, sender) = picked;
         {
             let node = inner
                 .teams
@@ -374,6 +379,7 @@ impl GpuRegistry {
                 LeaseInfo {
                     owner_sub: owner_sub.to_owned(),
                     gpus: indexes.clone(),
+                    leased_at: std::time::Instant::now(),
                 },
             );
             node.last_used = stamp;
@@ -392,9 +398,7 @@ impl GpuRegistry {
             guard: LeaseGuard {
                 registry: self.clone(),
                 team_slug: team_slug.to_owned(),
-                node_id,
                 lease_id: lease_id.to_owned(),
-                generation,
             },
         })
     }
@@ -417,6 +421,11 @@ impl GpuRegistry {
         }
         let _queued = self.queue(team_slug, limits)?;
         loop {
+            // Arm the notification before checking capacity so a release
+            // between the check and the await cannot be missed.
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             match self.try_acquire(team_slug, gpus, owner_sub, lease_id, limits) {
                 Ok(route) => return Ok(route),
                 Err(AcquireError::Full) => {}
@@ -427,23 +436,20 @@ impl GpuRegistry {
                 return Err(AcquireError::Full);
             }
             tokio::select! {
-                () = self.changed.notified() => {}
+                () = &mut notified => {}
                 () = tokio::time::sleep(deadline - now) => return Err(AcquireError::Full),
             }
         }
     }
 
-    fn release(&self, team_slug: &str, node_id: &str, lease_id: &str, generation: u64) {
+    fn release(&self, team_slug: &str, lease_id: &str) {
         let mut inner = self.lock();
-        let removed = inner
-            .teams
-            .get_mut(team_slug)
-            .and_then(|nodes| {
-                nodes
-                    .iter_mut()
-                    .find(|node| node.node_id == node_id && node.generation == generation)
-            })
-            .and_then(|node| node.leases.remove(lease_id));
+        purge_expired(&mut inner, self.lease_ttl);
+        let removed = inner.teams.get_mut(team_slug).and_then(|nodes| {
+            nodes
+                .iter_mut()
+                .find_map(|node| node.leases.remove(lease_id))
+        });
         if let Some(lease) = removed {
             decrement(&mut inner, &lease.owner_sub);
         }
@@ -454,6 +460,7 @@ impl GpuRegistry {
 
     fn detach(&self, team_slug: &str, node_id: &str, generation: u64) {
         let mut inner = self.lock();
+        purge_expired(&mut inner, self.lease_ttl);
         let mut released = Vec::new();
         if let Some(nodes) = inner.teams.get_mut(team_slug)
             && let Some(index) = nodes
@@ -473,69 +480,37 @@ impl GpuRegistry {
         self.inventory_changed.notify_one();
     }
 
-    /// Applies the owner's price for every team; returns whether anything changed.
-    pub fn set_settings(&self, settings: &[GpuSettings]) -> bool {
-        let values: BTreeMap<String, PoolSettings> = settings
-            .iter()
-            .filter(|entry| reverse_core::wire::valid_pool_slug(&entry.team_slug))
-            .map(|entry| {
-                (
-                    entry.team_slug.clone(),
-                    PoolSettings {
-                        price: entry.price_usd_per_gpu_hour.as_str().to_owned(),
-                        max_gpus: entry.max_gpus,
-                    },
-                )
-            })
-            .collect();
-        let mut inner = self.lock();
-        if inner.settings == values {
-            return false;
-        }
-        inner.settings = values;
-        drop(inner);
-        self.inventory_changed.notify_one();
-        true
-    }
-
-    /// Every connected GPU node as the inventory describes it.
-    #[must_use]
-    pub fn snapshot(&self) -> Vec<InventoryGpuNode> {
-        let inner = self.lock();
-        let mut nodes: Vec<InventoryGpuNode> = inner
-            .teams
-            .iter()
-            .flat_map(|(team_slug, nodes)| {
-                nodes.iter().map(move |node| InventoryGpuNode {
-                    node_id: node.node_id.clone(),
-                    owner_sub: node.owner_sub.clone(),
-                    team_slug: team_slug.clone(),
-                    gpus: node.gpus.clone(),
-                    max_jobs: node.max_jobs,
-                    leases: node
-                        .leases
-                        .iter()
-                        .map(|(lease_id, lease)| InventoryGpuLease {
-                            lease_id: lease_id.clone(),
-                            owner_sub: lease.owner_sub.clone(),
-                            gpus: lease.gpus.clone(),
-                        })
-                        .collect(),
-                })
-            })
-            .collect();
-        nodes.sort_by(|a, b| (&a.team_slug, &a.node_id).cmp(&(&b.team_slug, &b.node_id)));
-        nodes
-    }
-
     /// Resolves when a node or lease changed.
     pub async fn changed(&self) {
         self.changed.notified().await;
     }
+}
 
-    /// Resolves when the inventory may have changed.
-    pub async fn inventory_changed(&self) {
-        self.inventory_changed.notified().await;
+/// Drops leases whose jobs never ended (for instance the node died mid-job and
+/// reconnected). Their GPUs are handed back so one dead job cannot wedge a pool.
+pub(super) fn purge_expired(inner: &mut Inner, ttl: std::time::Duration) {
+    let Some(cutoff) = std::time::Instant::now().checked_sub(ttl) else {
+        return;
+    };
+    let mut expired = Vec::new();
+    for nodes in inner.teams.values_mut() {
+        for node in nodes.iter_mut() {
+            let stale: Vec<String> = node
+                .leases
+                .iter()
+                .filter(|(_, lease)| lease.leased_at < cutoff)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in stale {
+                if let Some(lease) = node.leases.remove(&id) {
+                    expired.push(lease.owner_sub);
+                }
+            }
+        }
+    }
+    for owner_sub in expired {
+        tracing::warn!(%owner_sub, "gpu.lease_expired");
+        decrement(inner, &owner_sub);
     }
 }
 
@@ -570,6 +545,11 @@ fn free_indexes(node: &Node, want: u32) -> Option<Vec<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reverse_core::inventory::GpuSettings;
+
+    fn test_registry() -> Arc<GpuRegistry> {
+        GpuRegistry::new(std::time::Duration::from_secs(3600))
+    }
 
     use hyper_util::rt::{TokioExecutor, TokioIo};
 
@@ -606,8 +586,8 @@ mod tests {
 
     #[test]
     fn a_lease_takes_exactly_the_requested_devices_and_is_released_on_drop() {
-        let registry = GpuRegistry::new();
-        let _node = registry.attach(
+        let registry = test_registry();
+        let _new_node = registry.attach(
             "team-a".to_owned(),
             "node-1".to_owned(),
             "owner".to_owned(),
@@ -627,8 +607,8 @@ mod tests {
 
     #[test]
     fn capacity_and_per_user_limits_are_enforced() {
-        let registry = GpuRegistry::new();
-        let _node = registry.attach(
+        let registry = test_registry();
+        let _new_node = registry.attach(
             "team-a".to_owned(),
             "node-1".to_owned(),
             "owner".to_owned(),
@@ -659,9 +639,137 @@ mod tests {
     }
 
     #[test]
+    fn a_reconnect_keeps_running_leases_counted_against_capacity() {
+        let registry = test_registry();
+        let node = registry.attach(
+            "team-a".to_owned(),
+            "node-1".to_owned(),
+            "owner".to_owned(),
+            devices(&[0, 1]),
+            2,
+            sender(),
+        );
+        let first = registry
+            .try_acquire(
+                "team-a",
+                1,
+                "alice",
+                "lease-1",
+                GpuLimits {
+                    max_per_user: 2,
+                    max_queue: 1,
+                },
+            )
+            .expect("first lease");
+        assert_eq!(first.gpus, vec![0]);
+        // The node reconnects while its old tunnel is still registered.
+        let _new_node = registry.attach(
+            "team-a".to_owned(),
+            "node-1".to_owned(),
+            "owner".to_owned(),
+            devices(&[0, 1]),
+            2,
+            sender(),
+        );
+        let second = registry
+            .try_acquire(
+                "team-a",
+                1,
+                "bob",
+                "lease-2",
+                GpuLimits {
+                    max_per_user: 2,
+                    max_queue: 1,
+                },
+            )
+            .expect("one GPU still free");
+        assert_eq!(second.gpus, vec![1]);
+        let limited = registry.try_acquire(
+            "team-a",
+            1,
+            "carol",
+            "lease-3",
+            GpuLimits {
+                max_per_user: 9,
+                max_queue: 1,
+            },
+        );
+        assert!(matches!(limited, Err(AcquireError::Full)));
+        // the old guard detaching must not release the inherited lease either
+        drop(node);
+        assert!(matches!(
+            registry.try_acquire(
+                "team-a",
+                1,
+                "carol",
+                "lease-4",
+                GpuLimits {
+                    max_per_user: 9,
+                    max_queue: 1
+                },
+            ),
+            Err(AcquireError::Full)
+        ));
+        // dropping the pre-reconnect lease releases it on the new node
+        drop(first);
+        let third = registry
+            .try_acquire(
+                "team-a",
+                1,
+                "carol",
+                "lease-3",
+                GpuLimits {
+                    max_per_user: 9,
+                    max_queue: 1,
+                },
+            )
+            .expect("released lease is reusable");
+        assert_eq!(third.gpus, vec![0]);
+    }
+
+    #[test]
+    fn a_forgotten_lease_expires_after_the_ttl() {
+        let registry = GpuRegistry::new(std::time::Duration::from_millis(1));
+        let _new_node = registry.attach(
+            "team-a".to_owned(),
+            "node-1".to_owned(),
+            "owner".to_owned(),
+            devices(&[0]),
+            1,
+            sender(),
+        );
+        let lease = registry
+            .try_acquire(
+                "team-a",
+                1,
+                "alice",
+                "lease-1",
+                GpuLimits {
+                    max_per_user: 9,
+                    max_queue: 1,
+                },
+            )
+            .expect("first lease");
+        // simulate a lease whose owner vanished without dropping the guard
+        std::mem::forget(lease.guard);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let again = registry.try_acquire(
+            "team-a",
+            1,
+            "bob",
+            "lease-2",
+            GpuLimits {
+                max_per_user: 9,
+                max_queue: 1,
+            },
+        );
+        assert!(again.is_ok(), "expired lease must not hold the GPU");
+    }
+
+    #[test]
     fn a_consumer_cannot_hold_more_than_its_limit() {
-        let registry = GpuRegistry::new();
-        let _node = registry.attach(
+        let registry = test_registry();
+        let _new_node = registry.attach(
             "team-a".to_owned(),
             "node-1".to_owned(),
             "owner".to_owned(),
@@ -684,7 +792,7 @@ mod tests {
 
     #[test]
     fn prices_are_applied_per_team_and_validated() {
-        let registry = GpuRegistry::new();
+        let registry = test_registry();
         let price = reverse_core::inventory::Price::parse("1.5").expect("price");
         assert!(registry.set_settings(&[GpuSettings {
             team_slug: "team-a".to_owned(),

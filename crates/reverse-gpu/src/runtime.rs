@@ -135,11 +135,15 @@ impl JobRuntime for PodmanRuntime {
                 .map_err(|error| RuntimeError::Spawn(error.to_string()))?;
             let _ = events.send(GpuEvent::Started { lease_secs: 0 }).await;
             let payload = payload(&spec)?;
+            let mut stdin_error: Option<String> = None;
             if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(&payload)
-                    .await
-                    .map_err(|error| RuntimeError::Spawn(error.to_string()))?;
+                // A broken pipe means the podman client died before the payload
+                // arrived. Drain the output anyway so podman's stderr explains why,
+                // then surface that failure instead of the sandbox's exit status.
+                if let Err(error) = stdin.write_all(&payload).await {
+                    tracing::warn!(%error, "gpu.stdin_write_failed");
+                    stdin_error = Some(error.to_string());
+                }
             }
             let stdout = child
                 .stdout
@@ -149,40 +153,43 @@ impl JobRuntime for PodmanRuntime {
                 .stderr
                 .take()
                 .ok_or_else(|| RuntimeError::Spawn("missing stderr".to_owned()))?;
-            let mut out = BufReader::new(stdout);
-            let mut err = BufReader::new(stderr);
+            // The reader tasks own the pipes. Lines are assembled there, not in the
+            // select below, so a branch dropped by `select!` never loses half a line.
+            let (lines, mut lines_rx) = mpsc::channel::<StreamEvent>(8);
+            tokio::spawn(read_stream(stdout, Stream::Stdout, lines.clone()));
+            tokio::spawn(read_stream(stderr, Stream::Stderr, lines));
+
             let mut cancelled = false;
-            let mut out_closed = false;
-            let mut err_closed = false;
-            loop {
+            let mut open = 2_u8;
+            let mut saw_error_event = false;
+            let mut read_failure: Option<String> = None;
+            while open > 0 {
                 tokio::select! {
                     changed = cancel.changed() => {
                         if changed.is_ok() && *cancel.borrow() {
                             let _ = child.start_kill();
+                            cleanup(&spec.lease_id).await;
                             cancelled = true;
                             break;
                         }
                     }
-                    line = read_line(&mut out), if !out_closed => match line {
-                        Ok(Some(line)) => forward_stdout(&events, &line).await,
-                        Ok(None) => out_closed = true,
-                        Err(error) => {
-                            tracing::warn!(%error, "gpu.stdout_read_failed");
+                    event = lines_rx.recv() => match event {
+                        Some(StreamEvent::Line { stream: Stream::Stdout, line }) => {
+                            saw_error_event |= forward_stdout(&events, &line).await;
+                        }
+                        Some(StreamEvent::Line { stream: Stream::Stderr, line }) => {
+                            forward_stderr(&events, &line).await;
+                        }
+                        Some(StreamEvent::Ended) => open -= 1,
+                        Some(StreamEvent::Failed { stream, message }) => {
+                            tracing::warn!(stream = stream.label(), %message, "gpu.stream_read_failed");
                             let _ = child.start_kill();
+                            cleanup(&spec.lease_id).await;
+                            read_failure = Some(message);
                             break;
                         }
-                    },
-                    line = read_line(&mut err), if !err_closed => match line {
-                        Ok(Some(line)) => forward_stderr(&events, &line).await,
-                        Ok(None) => err_closed = true,
-                        Err(error) => {
-                            tracing::warn!(%error, "gpu.stderr_read_failed");
-                            err_closed = true;
-                        }
-                    },
-                }
-                if out_closed && err_closed {
-                    break;
+                        None => break,
+                    }
                 }
             }
             let status = child
@@ -190,11 +197,25 @@ impl JobRuntime for PodmanRuntime {
                 .await
                 .map_err(|error| RuntimeError::Failed(error.to_string()))?;
             if cancelled {
-                cleanup(&spec.lease_id).await;
                 return Err(RuntimeError::Cancelled);
             }
+            if let Some(message) = read_failure {
+                return Err(RuntimeError::Failed(format!(
+                    "reading the sandbox output: {message}"
+                )));
+            }
+            if let Some(message) = stdin_error {
+                cleanup(&spec.lease_id).await;
+                return Err(RuntimeError::Failed(format!(
+                    "the job could not be written to the sandbox ({message}); podman exited with {status}"
+                )));
+            }
             if !status.success() {
-                return Err(RuntimeError::Failed(format!("podman exited with {status}")));
+                return if saw_error_event {
+                    Err(RuntimeError::JobReported)
+                } else {
+                    Err(RuntimeError::Failed(format!("podman exited with {status}")))
+                };
             }
             Ok(())
         })
@@ -239,14 +260,18 @@ fn payload(spec: &JobSpec) -> Result<Vec<u8>, RuntimeError> {
     serde_json::to_vec(&request).map_err(|error| RuntimeError::Spawn(error.to_string()))
 }
 
-async fn forward_stdout(events: &mpsc::Sender<GpuEvent>, line: &[u8]) {
+/// Forwards a stdout line; returns true when the line carried an error event the sandbox
+/// already reported, so the caller can avoid emitting a second, generic one.
+async fn forward_stdout(events: &mpsc::Sender<GpuEvent>, line: &[u8]) -> bool {
     let trimmed = trim_newline(line);
     if trimmed.is_empty() {
-        return;
+        return false;
     }
     match serde_json::from_slice::<GpuEvent>(trimmed) {
         Ok(event) => {
+            let reported = matches!(event, GpuEvent::Error { .. });
             let _ = events.send(event).await;
+            reported
         }
         Err(error) => {
             tracing::warn!(%error, "gpu.event_malformed");
@@ -257,6 +282,7 @@ async fn forward_stdout(events: &mpsc::Sender<GpuEvent>, line: &[u8]) {
                     traceback: Vec::new(),
                 })
                 .await;
+            true
         }
     }
 }
@@ -271,6 +297,62 @@ async fn forward_stderr(events: &mpsc::Sender<GpuEvent>, line: &[u8]) {
 
 fn trim_newline(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\n").unwrap_or(line)
+}
+
+#[derive(Clone, Copy)]
+enum Stream {
+    Stdout,
+    Stderr,
+}
+
+impl Stream {
+    fn label(self) -> &'static str {
+        match self {
+            Stream::Stdout => "stdout",
+            Stream::Stderr => "stderr",
+        }
+    }
+}
+
+enum StreamEvent {
+    Line { stream: Stream, line: Vec<u8> },
+    Ended,
+    Failed { stream: Stream, message: String },
+}
+
+/// Reads `reader` line by line, forwarding complete lines until EOF or failure.
+async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
+    reader: R,
+    stream: Stream,
+    lines: mpsc::Sender<StreamEvent>,
+) {
+    let mut reader = BufReader::new(reader);
+    loop {
+        match read_line(&mut reader).await {
+            Ok(Some(line)) => {
+                if lines
+                    .send(StreamEvent::Line { stream, line })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Ok(None) => {
+                let _ = lines.send(StreamEvent::Ended).await;
+                return;
+            }
+            Err(error) => {
+                let _ = lines
+                    .send(StreamEvent::Failed {
+                        stream,
+                        message: error.to_string(),
+                    })
+                    .await;
+                return;
+            }
+        }
+    }
 }
 
 /// Reads one newline-terminated line without ever buffering more than the frame

@@ -72,7 +72,7 @@ impl Relay {
         };
         let gpu = match &config.gpu {
             Some(gpu) => Some(GpuRuntime {
-                registry: GpuRegistry::new(),
+                registry: GpuRegistry::new(gpu.lease_cap.mul_f64(2.0)),
                 machine: Arc::new(
                     MachineClient::new(
                         &config.auth_issuer,
@@ -148,6 +148,7 @@ impl Relay {
             trust_forwarded_for: config.trust_forwarded_for,
             shutdown: shutdown.clone(),
             gpu: gpu.clone(),
+            pending_tunnels: crate::tunnel_server::Reservations::default(),
         });
         let api_state = Arc::new(ApiState {
             registry: registry.clone(),

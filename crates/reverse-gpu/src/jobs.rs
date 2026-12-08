@@ -29,6 +29,11 @@ pub struct JobSpec {
 /// Why a runtime ended without a normal completion.
 #[derive(Debug, Error)]
 pub enum RuntimeError {
+    /// The job already reported its own error event (for example the user's exception);
+    /// nothing more to report.
+    #[error("the job reported its own error")]
+    JobReported,
+
     /// The container or process could not start.
     #[error("cannot start the sandbox: {0}")]
     Spawn(String),
@@ -251,6 +256,9 @@ async fn run_job(
         Ok(Err(RuntimeError::Cancelled)) => {
             send(&events, cancelled_error()).await;
         }
+        Ok(Err(RuntimeError::JobReported)) => {
+            // The sandbox already sent a detailed error event.
+        }
         Ok(Err(error)) => {
             tracing::warn!(%error, lease = %spec.lease_id, "job.runtime_failed");
             send(&events, sandbox_error()).await;
@@ -262,7 +270,7 @@ async fn run_job(
             send(&events, timeout_error()).await;
         }
     }
-    let billed = started.elapsed().as_secs();
+    let billed = started.elapsed().as_secs_f64().ceil() as u64;
     send(
         &events,
         GpuEvent::Done {
@@ -274,8 +282,11 @@ async fn run_job(
     let _ = done.send(true);
 }
 
+/// Terminal events must not block cleanup forever behind a stalled stream.
+const EVENT_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
 async fn send(events: &mpsc::Sender<GpuEvent>, event: GpuEvent) {
-    let _ = events.send(event).await;
+    let _ = tokio::time::timeout(EVENT_SEND_TIMEOUT, events.send(event)).await;
 }
 
 fn timeout_error() -> GpuEvent {
