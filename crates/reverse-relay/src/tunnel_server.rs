@@ -1,8 +1,9 @@
 //! Accepts agent tunnels: HTTP/1.1 upgrade, verified token, then HTTP/2 to the agent.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use http::{HeaderMap, Method, Request, Response, StatusCode, header};
@@ -13,17 +14,64 @@ use hyper_util::rt::{TokioExecutor, TokioTimer};
 use reverse_core::body::{ProxyBody, empty};
 use reverse_core::forward::error_response;
 use reverse_core::shutdown::triggered;
-use reverse_core::wire::{TUNNEL_PATH, TUNNEL_PROTOCOL};
+use reverse_core::wire::{TUNNEL_PATH, TUNNEL_PROTOCOL, TunnelKind};
 use tokio::sync::{Semaphore, watch};
 
 use crate::auth::{AuthState, Identity};
 use crate::error::TunnelError;
+use crate::gpu::GpuRuntime;
 use crate::limiter::{Decision, FailureLimiter};
 use crate::registry::{NodeIdentity, Registry};
 use crate::watcher;
 
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Reservations of tunnel slots per account for upgrades that are not registered yet.
+///
+/// The capacity check happens before the node completes its handshake; without a
+/// reservation, concurrent upgrades from one account would all pass the check and
+/// exceed `max_tunnels_per_user` once registered.
+#[derive(Clone, Default)]
+pub(crate) struct Reservations(Arc<Mutex<HashMap<String, usize>>>);
+
+impl Reservations {
+    pub(crate) fn try_acquire(
+        &self,
+        account: &str,
+        max: usize,
+        used: usize,
+    ) -> Option<Reservation> {
+        let mut counts = self.0.lock().expect("reservations poisoned");
+        let pending = counts.get(account).copied().unwrap_or(0);
+        if used + pending >= max {
+            return None;
+        }
+        *counts.entry(account.to_owned()).or_insert(0) += 1;
+        Some(Reservation {
+            counts: self.0.clone(),
+            account: account.to_owned(),
+        })
+    }
+}
+
+pub(crate) struct Reservation {
+    counts: Arc<Mutex<HashMap<String, usize>>>,
+    account: String,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Ok(mut counts) = self.counts.lock()
+            && let Some(pending) = counts.get_mut(&self.account)
+        {
+            *pending -= 1;
+            if *pending == 0 {
+                counts.remove(&self.account);
+            }
+        }
+    }
+}
 
 /// Shared state of the tunnel listener.
 pub struct TunnelState {
@@ -45,6 +93,10 @@ pub struct TunnelState {
     pub trust_forwarded_for: bool,
     /// Stops every tunnel on shutdown.
     pub shutdown: watch::Receiver<bool>,
+    /// GPU sharing state; `None` refuses GPU tunnels.
+    pub gpu: Option<Arc<GpuRuntime>>,
+    /// Reservations for upgrades that are not registered yet.
+    pub(crate) pending_tunnels: Reservations,
 }
 
 /// The caller's address, from the proxy header when a trusted proxy sits in front.
@@ -117,14 +169,30 @@ pub async fn handle(
         }
     };
     state.limiter.success(address);
-    if state.registry.tunnel_count(&identity.account) >= state.max_tunnels_per_user {
+    if identity.kind == TunnelKind::Gpu && state.gpu.is_none() {
+        return Ok(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gpu_disabled",
+            "GPU sharing is not enabled on this relay",
+        ));
+    }
+    let gpu_tunnels = state
+        .gpu
+        .as_ref()
+        .map_or(0, |gpu| gpu.registry.tunnel_count(&identity.sub));
+    let used = state.registry.tunnel_count(&identity.account) + gpu_tunnels;
+    let Some(reservation) = state.pending_tunnels.try_acquire(
+        identity.account.as_str(),
+        state.max_tunnels_per_user,
+        used,
+    ) else {
         tracing::warn!(
             user = %identity.account,
             %peer,
             "tunnel.rejected_account_capacity"
         );
         return Ok(too_many(Duration::from_secs(30)));
-    }
+    };
     let Ok(permit) = state.limit.clone().try_acquire_owned() else {
         tracing::warn!(%peer, "tunnel.rejected_capacity");
         return Ok(error_response(
@@ -138,6 +206,7 @@ pub async fn handle(
     // The task owns the permit and ends with the tunnel or on shutdown.
     tokio::spawn(async move {
         let _permit = permit;
+        let _reservation = reservation;
         tracing::info!(
             user = %identity.account,
             node_id = %identity.node_id(),
@@ -145,12 +214,25 @@ pub async fn handle(
             "tunnel.accepted"
         );
         match on_upgrade.await {
-            Ok(upgraded) => match run_tunnel(upgraded, &identity, &state).await {
-                Ok(()) => tracing::info!(user = %identity.account, %peer, "tunnel.closed"),
-                Err(error) => {
-                    tracing::warn!(user = %identity.account, %peer, %error, "tunnel.failed");
+            Ok(upgraded) => {
+                let result = match identity.kind {
+                    TunnelKind::Models => run_tunnel(upgraded, &identity, &state).await,
+                    TunnelKind::Gpu => match &state.gpu {
+                        Some(gpu) => {
+                            crate::gpu::tunnel::run(upgraded, &identity, &state, gpu.clone()).await
+                        }
+                        None => Ok(()),
+                    },
+                };
+                match result {
+                    Ok(()) => {
+                        tracing::info!(user = %identity.account, %peer, kind = ?identity.kind, "tunnel.closed")
+                    }
+                    Err(error) => {
+                        tracing::warn!(user = %identity.account, %peer, %error, "tunnel.failed");
+                    }
                 }
-            },
+            }
             Err(error) => tracing::warn!(%peer, %error, "tunnel.upgrade_failed"),
         }
     });

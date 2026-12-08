@@ -126,4 +126,7 @@ pub enum TunnelError {
     /// The HTTP/2 connection broke.
     #[error("tunnel connection failed: {0}")]
     Serve(#[source] hyper::Error),
+    /// The node could not set up its identity or TLS.
+    #[error("node startup failed: {0}")]
+    Startup(#[source] Box<dyn std::error::Error + Send + Sync>),
 }

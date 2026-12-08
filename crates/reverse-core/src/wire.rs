@@ -1,6 +1,9 @@
 //! Wire contract between the agent and the relay.
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::host_identity::{HostId, HostName};
 use crate::status::AgentStatus;
@@ -25,6 +28,63 @@ pub const AGENT_STATUS_PATH: &str = "/_agent/status";
 
 /// Path the relay opens through the tunnel to receive model and status changes as a stream.
 pub const AGENT_EVENTS_PATH: &str = "/_agent/events";
+
+/// Path the relay polls through a GPU tunnel to learn the pool and its devices.
+pub const GPU_INFO_PATH: &str = "/_agent/gpu";
+
+/// Path the relay opens through a GPU tunnel to submit one job and stream its events.
+pub const GPU_JOBS_PATH: &str = "/_agent/gpu/jobs";
+
+/// Suffix of the cancel route: `GPU_JOBS_PATH/{id}/cancel`.
+pub const GPU_CANCEL_SUFFIX: &str = "/cancel";
+
+/// Largest single NDJSON event line the node emits (and the relay accepts).
+pub const GPU_MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Public GPU API prefix on the relay's API listener.
+pub const GPU_API_PREFIX: &str = "/gpu/v1";
+/// `POST /gpu/v1/pools/{team-slug}/jobs`.
+pub const GPU_POOLS_ROUTE_PREFIX: &str = "/gpu/v1/pools/";
+/// Suffix of the submit route after the team slug.
+pub const GPU_JOBS_SUFFIX: &str = "/jobs";
+/// `DELETE /gpu/v1/jobs/{lease-id}`.
+pub const GPU_CANCEL_ROUTE_PREFIX: &str = "/gpu/v1/jobs/";
+
+/// What a tunnel serves, from the scope of the token that opened it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunnelKind {
+    /// Model proxy (`tunnel:serve`).
+    Models,
+    /// Team GPU pool (`gpu:serve`).
+    Gpu,
+}
+
+/// A team slug, the GPU pool locator grammar.
+#[must_use]
+pub fn valid_pool_slug(slug: &str) -> bool {
+    let mut bytes = slug.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    slug.len() <= 63
+        && (first.is_ascii_lowercase() || first.is_ascii_digit())
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The public form of a job request: the relay adds the lease and the devices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuJobSubmission {
+    /// Function source to execute.
+    pub code: String,
+    /// Base64 (URL-safe, unpadded) safe codec of `(args, kwargs)`.
+    pub args: String,
+    /// GPUs the job needs.
+    pub gpus: u32,
+    /// Requested wall-clock limit; the relay caps it and the node enforces it.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
 
 /// Authority used for requests sent through the tunnel; the connection already picks the peer.
 pub const TUNNEL_AUTHORITY: &str = "reverse-agent";
@@ -233,9 +293,389 @@ pub enum AgentEvent {
     Status(AgentStatus),
 }
 
+/// One GPU a node offers to its pool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuDevice {
+    /// Device index on the host.
+    pub index: u32,
+    /// Driver name, e.g. `NVIDIA GeForce RTX 4090`.
+    pub name: String,
+    /// Total device memory in MiB.
+    pub vram_mb: u64,
+}
+
+/// The pool a GPU node serves, served at [`GPU_INFO_PATH`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuInfo {
+    /// Team slug the node attached to.
+    pub team_slug: String,
+    /// Devices this node offers.
+    pub gpus: Vec<GpuDevice>,
+    /// Concurrent jobs the node accepts.
+    pub max_jobs: u32,
+}
+
+/// A job submitted by the relay through the tunnel, served at [`GPU_JOBS_PATH`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuJobRequest {
+    /// Source code of the decorated function body to run.
+    pub code: String,
+    /// Base64 (URL-safe, unpadded) safe codec of `(args, kwargs)`.
+    pub args: String,
+    /// GPUs the job needs.
+    pub gpus: u32,
+    /// Hard wall-clock limit for the job.
+    pub timeout_secs: u64,
+    /// Relay lease identifier, echoed back for billing correlation.
+    pub lease_id: String,
+    /// Device indexes the relay granted; the node runs on exactly these.
+    #[serde(default)]
+    pub gpu_indexes: Vec<u32>,
+}
+
+/// Largest `args` payload accepted after base64 decoding.
+pub const GPU_MAX_ARGS_BYTES: usize = 64 * 1024 * 1024;
+
+/// Why a job request could not be accepted.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum GpuRequestError {
+    /// The source was empty.
+    #[error("code must not be empty")]
+    EmptyCode,
+    /// The source exceeded the job cap.
+    #[error("code exceeded {0} bytes")]
+    CodeTooLarge(usize),
+    /// The base64 payload was malformed.
+    #[error("args is not URL-safe base64")]
+    BadArgs,
+    /// The decoded arguments exceeded the job cap.
+    #[error("args exceeded {0} bytes")]
+    ArgsTooLarge(usize),
+    /// `gpus` was zero.
+    #[error("gpus must be at least 1")]
+    NoGpu,
+    /// The lease id is missing or malformed.
+    #[error("leaseId must be 1 to 128 ASCII alphanumerics, '-' or '_'")]
+    BadLeaseId,
+    /// The decoded arguments are not the `(positional, keyword)` pair.
+    #[error("args must decode to a JSON [positional, keyword] pair")]
+    BadArgsShape,
+    /// `gpus` exceeded the pool ceiling.
+    #[error("gpus exceeded {0}")]
+    TooManyGpus(u32),
+    /// The timeout was zero or above the node ceiling.
+    #[error("timeoutSecs must be between 1 and {0}")]
+    BadTimeout(u64),
+    /// The requested devices do not match the granted set.
+    #[error("gpuIndexes must name exactly {0} available devices")]
+    BadIndexes(usize),
+}
+
+/// Checks the outer `[positional, keyword]` shape without decoding nested
+/// values, so arbitrary-size integers and deep structures reach Python intact.
+fn args_pair_shape(bytes: &[u8]) -> bool {
+    let mut index = skip_ws(bytes, 0);
+    if bytes.get(index) != Some(&b'[') || bytes.get(skip_ws(bytes, index + 1)) != Some(&b'[') {
+        return false;
+    }
+    let Some(after_args) = json_value(bytes, index + 1, 0) else {
+        return false;
+    };
+    index = skip_ws(bytes, after_args);
+    if bytes.get(index) != Some(&b',') {
+        return false;
+    }
+    index = skip_ws(bytes, index + 1);
+    if bytes.get(index) != Some(&b'{') {
+        return false;
+    }
+    let Some(after_kwargs) = json_value(bytes, index, 0) else {
+        return false;
+    };
+    index = skip_ws(bytes, after_kwargs);
+    if bytes.get(index) != Some(&b']') {
+        return false;
+    }
+    index = skip_ws(bytes, index + 1);
+    index == bytes.len()
+}
+
+/// Skips ASCII JSON whitespace; returns the index past it.
+fn skip_ws(bytes: &[u8], mut index: usize) -> usize {
+    while matches!(bytes.get(index), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+        index += 1;
+    }
+    index
+}
+
+const MAX_JSON_DEPTH: u32 = 128;
+
+/// Parses one JSON value and returns the index after it.
+fn json_value(bytes: &[u8], start: usize, depth: u32) -> Option<usize> {
+    if depth > MAX_JSON_DEPTH {
+        return None;
+    }
+    let index = skip_ws(bytes, start);
+    match bytes.get(index)? {
+        b'"' => json_string(bytes, index),
+        b'[' => json_array(bytes, index, depth),
+        b'{' => json_object(bytes, index, depth),
+        b't' => literal(bytes, index, b"true"),
+        b'f' => literal(bytes, index, b"false"),
+        b'n' => literal(bytes, index, b"null"),
+        b'-' | b'0'..=b'9' => json_number(bytes, index),
+        _ => None,
+    }
+}
+
+fn literal(bytes: &[u8], index: usize, word: &[u8]) -> Option<usize> {
+    bytes
+        .get(index..index + word.len())
+        .is_some_and(|slice| slice == word)
+        .then_some(index + word.len())
+}
+
+fn json_string(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut index = start + 1;
+    loop {
+        let byte = *bytes.get(index)?;
+        match byte {
+            b'"' => return Some(index + 1),
+            b'\\' => {
+                index += 1;
+                match bytes.get(index)? {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => index += 1,
+                    b'u' => {
+                        let hex = bytes.get(index + 1..index + 5)?;
+                        if !hex.iter().all(u8::is_ascii_hexdigit) {
+                            return None;
+                        }
+                        index += 5;
+                    }
+                    _ => return None,
+                }
+            }
+            0x00..=0x1f => return None,
+            _ => index += 1,
+        }
+    }
+}
+
+fn json_number(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut index = start;
+    if bytes.get(index) == Some(&b'-') {
+        index += 1;
+    }
+    let digits = index;
+    while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+        index += 1;
+    }
+    if index == digits {
+        return None;
+    }
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let fraction = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        if index == fraction {
+            return None;
+        }
+    }
+    if matches!(bytes.get(index), Some(b'e' | b'E')) {
+        index += 1;
+        if matches!(bytes.get(index), Some(b'+' | b'-')) {
+            index += 1;
+        }
+        let exponent = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        if index == exponent {
+            return None;
+        }
+    }
+    Some(index)
+}
+
+fn json_array(bytes: &[u8], start: usize, depth: u32) -> Option<usize> {
+    let mut index = skip_ws(bytes, start + 1);
+    if bytes.get(index) == Some(&b']') {
+        return Some(index + 1);
+    }
+    loop {
+        index = json_value(bytes, index, depth + 1)?;
+        index = skip_ws(bytes, index);
+        match bytes.get(index) {
+            Some(b',') => index = skip_ws(bytes, index + 1),
+            Some(b']') => return Some(index + 1),
+            _ => return None,
+        }
+    }
+}
+
+fn json_object(bytes: &[u8], start: usize, depth: u32) -> Option<usize> {
+    let mut index = skip_ws(bytes, start + 1);
+    if bytes.get(index) == Some(&b'}') {
+        return Some(index + 1);
+    }
+    loop {
+        index = skip_ws(bytes, index);
+        if bytes.get(index) != Some(&b'"') {
+            return None;
+        }
+        index = json_string(bytes, index)?;
+        index = skip_ws(bytes, index);
+        if bytes.get(index) != Some(&b':') {
+            return None;
+        }
+        index = json_value(bytes, index + 1, depth + 1)?;
+        index = skip_ws(bytes, index);
+        match bytes.get(index) {
+            Some(b',') => index = skip_ws(bytes, index + 1),
+            Some(b'}') => return Some(index + 1),
+            _ => return None,
+        }
+    }
+}
+
+fn valid_lease_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+impl GpuJobRequest {
+    /// Validates the request against the node's limits before any container starts.
+    pub fn validate(
+        &self,
+        max_code_bytes: usize,
+        max_gpus: u32,
+        max_timeout_secs: u64,
+        available: &[u32],
+    ) -> Result<(), GpuRequestError> {
+        if self.code.is_empty() {
+            return Err(GpuRequestError::EmptyCode);
+        }
+        if !valid_lease_id(&self.lease_id) {
+            return Err(GpuRequestError::BadLeaseId);
+        }
+        if self.code.len() > max_code_bytes {
+            return Err(GpuRequestError::CodeTooLarge(max_code_bytes));
+        }
+        if self.gpus == 0 {
+            return Err(GpuRequestError::NoGpu);
+        }
+        if self.gpus > max_gpus {
+            return Err(GpuRequestError::TooManyGpus(max_gpus));
+        }
+        if self.timeout_secs == 0 || self.timeout_secs > max_timeout_secs {
+            return Err(GpuRequestError::BadTimeout(max_timeout_secs));
+        }
+        if usize::try_from(self.gpus).unwrap_or(0) != self.gpu_indexes.len()
+            || self
+                .gpu_indexes
+                .iter()
+                .any(|index| !available.contains(index))
+            || self
+                .gpu_indexes
+                .iter()
+                .enumerate()
+                .any(|(offset, index)| self.gpu_indexes[..offset].contains(index))
+        {
+            return Err(GpuRequestError::BadIndexes(self.gpu_indexes.len()));
+        }
+        let args = self.decode_args()?;
+        if args.len() > GPU_MAX_ARGS_BYTES {
+            return Err(GpuRequestError::ArgsTooLarge(GPU_MAX_ARGS_BYTES));
+        }
+        if !args_pair_shape(&args) {
+            return Err(GpuRequestError::BadArgsShape);
+        }
+        Ok(())
+    }
+
+    /// Decodes `args` from its URL-safe, unpadded base64 spelling.
+    pub fn decode_args(&self) -> Result<Vec<u8>, GpuRequestError> {
+        URL_SAFE_NO_PAD
+            .decode(self.args.as_bytes())
+            .map_err(|_| GpuRequestError::BadArgs)
+    }
+}
+
+/// One line of the `application/x-ndjson` stream served at [`GPU_JOBS_PATH`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase"
+)]
+pub enum GpuEvent {
+    /// Waiting for a device; `position` is 1-based.
+    Queued { position: u32 },
+    /// The sandbox started.
+    Started { lease_secs: u64 },
+    /// Standard output text.
+    Stdout { text: String },
+    /// Standard error text.
+    Stderr { text: String },
+    /// A safe-codec encoded result.
+    Result { data: String },
+    /// The remote raised; the traceback is already sanitised.
+    Error {
+        ename: String,
+        evalue: String,
+        traceback: Vec<String>,
+    },
+    /// The job ended; `billed_seconds` is the relay's `ceil` of its duration.
+    Done { billed_seconds: u64 },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shape(input: &str) -> bool {
+        args_pair_shape(input.as_bytes())
+    }
+
+    #[test]
+    fn the_pair_shape_accepts_valid_arguments() {
+        assert!(shape("[[], {}]"));
+        assert!(shape(
+            r#"[[1, "two", null, true, 2.5e3, {"k": [1, 2, {"n": null}]}], {"a": [true, false], "b": {}}]"#
+        ));
+        assert!(shape(r#"[ [ 1 ] , { } ]"#));
+        assert!(shape(r#"[["a\u0041b"], {}]"#));
+    }
+
+    #[test]
+    fn the_pair_shape_rejects_malformed_arguments() {
+        assert!(!shape("[[}, {}]"));
+        assert!(!shape("[[1 2], {}]"));
+        assert!(!shape("[[1,],{}]"));
+        assert!(!shape("[[1,], ]"));
+        assert!(!shape("[{}, {}]"));
+        assert!(!shape("[[], []]"));
+        assert!(!shape("[[1], "));
+        assert!(!shape("[[1], {}] trailing"));
+        assert!(!shape("[[01x], {}]"));
+        assert!(!shape("[[\"unterminated], {}]"));
+        assert!(!shape(""));
+        assert!(!shape("[]"));
+    }
+
+    #[test]
+    fn the_pair_shape_bounds_nesting() {
+        let deep = format!("[{}{}], {}]", "[".repeat(200), "]".repeat(200), "{}");
+        assert!(!shape(&deep));
+    }
 
     #[test]
     fn snapshot_uses_camel_case_on_the_wire() {
@@ -377,5 +817,129 @@ mod tests {
                 event
             );
         }
+    }
+
+    #[test]
+    fn gpu_job_events_use_the_contract_spelling() {
+        let lines = [
+            (
+                GpuEvent::Queued { position: 2 },
+                r#"{"type":"queued","position":2}"#,
+            ),
+            (
+                GpuEvent::Started { lease_secs: 0 },
+                r#"{"type":"started","leaseSecs":0}"#,
+            ),
+            (
+                GpuEvent::Stdout {
+                    text: "hi".to_owned(),
+                },
+                r#"{"type":"stdout","text":"hi"}"#,
+            ),
+            (
+                GpuEvent::Done { billed_seconds: 12 },
+                r#"{"type":"done","billedSeconds":12}"#,
+            ),
+            (
+                GpuEvent::Error {
+                    ename: "ValueError".to_owned(),
+                    evalue: "bad".to_owned(),
+                    traceback: vec!["line".to_owned()],
+                },
+                r#"{"type":"error","ename":"ValueError","evalue":"bad","traceback":["line"]}"#,
+            ),
+        ];
+        for (event, expected) in lines {
+            let json = serde_json::to_string(&event).unwrap();
+            assert_eq!(json, expected);
+            assert_eq!(serde_json::from_str::<GpuEvent>(&json).unwrap(), event);
+        }
+    }
+
+    #[test]
+    fn gpu_info_round_trips_in_camel_case() {
+        let info = GpuInfo {
+            team_slug: "team-a".to_owned(),
+            gpus: vec![GpuDevice {
+                index: 0,
+                name: "NVIDIA GB10".to_owned(),
+                vram_mb: 122880,
+            }],
+            max_jobs: 2,
+        };
+        let json = serde_json::to_string(&info).unwrap();
+        assert_eq!(
+            json,
+            r#"{"teamSlug":"team-a","gpus":[{"index":0,"name":"NVIDIA GB10","vramMb":122880}],"maxJobs":2}"#
+        );
+        assert_eq!(serde_json::from_str::<GpuInfo>(&json).unwrap(), info);
+    }
+
+    #[test]
+    fn a_gpu_job_request_validates_limits_and_indexes() {
+        let job = GpuJobRequest {
+            code: "return 1".to_owned(),
+            args: URL_SAFE_NO_PAD.encode(b"[[],{}]"),
+            gpus: 1,
+            timeout_secs: 30,
+            lease_id: "lease".to_owned(),
+            gpu_indexes: vec![0],
+        };
+        assert_eq!(job.decode_args().unwrap(), b"[[],{}]");
+        assert_eq!(job.validate(1024, 2, 60, &[0, 1]), Ok(()));
+        assert_eq!(
+            job.validate(1024, 2, 60, &[1]),
+            Err(GpuRequestError::BadIndexes(1))
+        );
+        assert!(matches!(
+            GpuJobRequest {
+                gpus: 0,
+                ..job.clone()
+            }
+            .validate(1024, 2, 60, &[0]),
+            Err(GpuRequestError::NoGpu)
+        ));
+        assert!(matches!(
+            GpuJobRequest {
+                args: "not base64!".to_owned(),
+                ..job.clone()
+            }
+            .validate(1024, 2, 60, &[0]),
+            Err(GpuRequestError::BadArgs)
+        ));
+        assert!(matches!(
+            GpuJobRequest {
+                timeout_secs: 0,
+                ..job.clone()
+            }
+            .validate(1024, 2, 60, &[0]),
+            Err(GpuRequestError::BadTimeout(60))
+        ));
+        assert!(matches!(
+            GpuJobRequest {
+                gpus: 2,
+                gpu_indexes: vec![0, 0],
+                ..job.clone()
+            }
+            .validate(1024, 2, 60, &[0, 1]),
+            Err(GpuRequestError::BadIndexes(2))
+        ));
+        assert!(matches!(
+            GpuJobRequest {
+                args: URL_SAFE_NO_PAD.encode(b"{}"),
+                ..job.clone()
+            }
+            .validate(1024, 2, 60, &[0]),
+            Err(GpuRequestError::BadArgsShape)
+        ));
+        let big = URL_SAFE_NO_PAD.encode(b"[[9007199254740993],{}]");
+        assert_eq!(
+            GpuJobRequest {
+                args: big,
+                ..job.clone()
+            }
+            .validate(1024, 2, 60, &[0]),
+            Ok(())
+        );
     }
 }

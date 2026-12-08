@@ -6,6 +6,7 @@ pub mod catalogue;
 pub mod config;
 pub mod crypto;
 pub mod error;
+pub mod gpu;
 pub mod inventory;
 pub mod limiter;
 pub mod litellm;
@@ -28,6 +29,10 @@ pub use error::RelayError;
 use crate::api::ApiState;
 use crate::auth::AuthState;
 use crate::catalogue::CatalogueNotifier;
+use crate::gpu::GpuRuntime;
+use crate::gpu::api::GpuApiState;
+use crate::gpu::authz::MachineClient;
+use crate::gpu::registry::{GpuLimits, GpuRegistry};
 use crate::inventory::Inventory;
 use crate::limiter::{FailureLimiter, LimiterConfig};
 use crate::litellm::LiteLlm;
@@ -42,6 +47,7 @@ pub struct Relay {
     litellm: LiteLlm,
     catalogue: Option<CatalogueNotifier>,
     inventory: Option<Inventory>,
+    gpu: Option<GpuRuntime>,
     tunnel_listener: TcpListener,
     api_listener: TcpListener,
 }
@@ -64,12 +70,35 @@ impl Relay {
             Some(inventory) => Some(Inventory::new(inventory).map_err(RelayError::Inventory)?),
             None => None,
         };
+        let gpu = match &config.gpu {
+            Some(gpu) => Some(GpuRuntime {
+                registry: GpuRegistry::new(
+                    gpu.lease_cap
+                        .saturating_mul(2)
+                        .saturating_add(std::time::Duration::from_secs(120)),
+                ),
+                machine: Arc::new(
+                    MachineClient::new(
+                        &config.auth_issuer,
+                        gpu.client_id.clone(),
+                        gpu.client_secret.clone(),
+                    )
+                    .map_err(RelayError::Gpu)?,
+                ),
+                limits: GpuLimits {
+                    max_per_user: gpu.max_per_user,
+                    max_queue: gpu.max_queue,
+                },
+            }),
+            None => None,
+        };
         Ok(Self {
             config,
             auth,
             litellm,
             catalogue,
             inventory,
+            gpu,
             tunnel_listener,
             api_listener,
         })
@@ -89,10 +118,28 @@ impl Relay {
     pub async fn serve(self, shutdown: watch::Receiver<bool>) {
         let config = Arc::new(self.config);
         let registry = Registry::new();
+        let auth = Arc::new(self.auth);
+        let gpu = self.gpu.map(Arc::new);
+        let gpu_api = match (&gpu, &config.gpu) {
+            (Some(runtime), Some(gpu_config)) => Some(Arc::new(GpuApiState {
+                auth: auth.clone(),
+                registry: runtime.registry.clone(),
+                limits: runtime.limits,
+                machine: runtime.machine.clone(),
+                scope: "gpu:execute".to_owned(),
+                queue_wait: gpu_config.queue_wait,
+                billing_tick: gpu_config.billing_tick,
+                lease_cap: gpu_config.lease_cap,
+                max_job_bytes: gpu_config.max_job_bytes,
+                body_timeout: config.idle_timeout,
+                topup_url: gpu_config.topup_url.clone(),
+            })),
+            _ => None,
+        };
 
         let tunnel_state = Arc::new(TunnelState {
             registry: registry.clone(),
-            auth: Arc::new(self.auth),
+            auth: auth.clone(),
             limiter: Arc::new(FailureLimiter::new(LimiterConfig {
                 threshold: config.auth_failure_threshold,
                 window: config.auth_failure_window,
@@ -104,6 +151,8 @@ impl Relay {
             max_tunnels_per_user: config.max_tunnels_per_user,
             trust_forwarded_for: config.trust_forwarded_for,
             shutdown: shutdown.clone(),
+            gpu: gpu.clone(),
+            pending_tunnels: crate::tunnel_server::Reservations::default(),
         });
         let api_state = Arc::new(ApiState {
             registry: registry.clone(),
@@ -111,6 +160,7 @@ impl Relay {
             request_timeout: config.request_timeout,
             idle_timeout: config.idle_timeout,
             max_request_bytes: config.max_request_bytes,
+            gpu: gpu_api,
         });
         let timing = Timing {
             interval: config.reconcile_interval,
@@ -136,13 +186,14 @@ impl Relay {
             let registry = registry.clone();
             let stop = shutdown.clone();
             let inventory = self.inventory;
+            let gpu_registry = gpu.as_ref().map(|runtime| runtime.registry.clone());
             let every = config
                 .inventory
                 .as_ref()
                 .map(|inventory| inventory.interval);
             async move {
                 if let (Some(inventory), Some(every)) = (inventory, every) {
-                    inventory::run(inventory, registry, every, stop).await;
+                    inventory::run(inventory, registry, gpu_registry, every, stop).await;
                 }
             }
         };

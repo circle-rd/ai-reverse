@@ -1,0 +1,170 @@
+//! A GPU node's tunnel: fetch its pool description, attach, register.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use http::{Method, Request, StatusCode, header};
+use http_body_util::{BodyExt, Limited};
+use hyper::client::conn::http2;
+use hyper::upgrade::Upgraded;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
+use reverse_core::body::{ProxyBody, empty};
+use reverse_core::shutdown::triggered;
+use reverse_core::wire::{GPU_INFO_PATH, GpuInfo, TUNNEL_AUTHORITY, valid_pool_slug};
+
+use crate::auth::Identity;
+use crate::error::TunnelError;
+use crate::gpu::GpuRuntime;
+use crate::tunnel_server::TunnelState;
+
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+const INFO_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_INFO_BYTES: usize = 64 * 1024;
+const MAX_GPUS_PER_NODE: usize = 64;
+const MAX_JOBS_PER_NODE: u32 = 64;
+
+/// Runs one GPU node's tunnel until it closes.
+pub async fn run(
+    upgraded: Upgraded,
+    identity: &Identity,
+    state: &TunnelState,
+    runtime: Arc<GpuRuntime>,
+) -> Result<(), TunnelError> {
+    let (sender, connection) = http2::Builder::new(TokioExecutor::new())
+        .timer(TokioTimer::new())
+        .keep_alive_interval(KEEP_ALIVE_INTERVAL)
+        .keep_alive_timeout(KEEP_ALIVE_TIMEOUT)
+        .keep_alive_while_idle(true)
+        .adaptive_window(true)
+        .handshake::<_, ProxyBody>(upgraded)
+        .await
+        .map_err(TunnelError::Handshake)?;
+
+    tokio::pin!(connection);
+    let info = tokio::select! {
+        info = fetch_info(&sender) => info?,
+        result = &mut connection => return result.map_err(TunnelError::Connection),
+    };
+    validate_info(&info)?;
+    if let Err(error) = runtime.machine.attach(&identity.sub, &info.team_slug).await {
+        tracing::warn!(user = %identity.account, team = %info.team_slug, %error, "gpu.attach_refused");
+        return Err(TunnelError::Gpu(
+            "the node owner is not a member of the team".to_owned(),
+        ));
+    }
+    if let Err(error) = runtime.machine.sync_pool(&info.team_slug).await {
+        tracing::warn!(team = %info.team_slug, %error, "gpu.pool_sync_failed");
+        return Err(TunnelError::Gpu(
+            "the pool could not be declared".to_owned(),
+        ));
+    }
+
+    let node_id = identity.node_id();
+    let lease = runtime.registry.attach(
+        info.team_slug.clone(),
+        node_id.clone(),
+        identity.sub.clone(),
+        info.gpus.clone(),
+        info.max_jobs,
+        sender,
+    );
+    tracing::info!(
+        user = %identity.account,
+        team = %info.team_slug,
+        node_id = %node_id,
+        gpus = info.gpus.len(),
+        "gpu.node_registered"
+    );
+    let mut shutdown = state.shutdown.clone();
+    tokio::select! {
+        result = &mut connection => result.map_err(TunnelError::Connection),
+        () = lease.replaced() => Ok(()),
+        () = triggered(&mut shutdown) => Ok(()),
+    }
+}
+
+async fn fetch_info(
+    sender: &hyper::client::conn::http2::SendRequest<ProxyBody>,
+) -> Result<GpuInfo, TunnelError> {
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(format!("http://{TUNNEL_AUTHORITY}{GPU_INFO_PATH}"))
+        .header(header::ACCEPT, "application/json")
+        .body(empty())?;
+    let response = tokio::time::timeout(INFO_TIMEOUT, sender.clone().send_request(request))
+        .await
+        .map_err(|_| TunnelError::Gpu("the node did not answer the pool probe".to_owned()))?
+        .map_err(TunnelError::Handshake)?;
+    if response.status() != StatusCode::OK {
+        return Err(TunnelError::Gpu(format!(
+            "the node answered the pool probe with {}",
+            response.status()
+        )));
+    }
+    let body = tokio::time::timeout(
+        INFO_TIMEOUT,
+        Limited::new(response.into_body(), MAX_INFO_BYTES).collect(),
+    )
+    .await
+    .map_err(|_| TunnelError::Gpu("the node did not finish the pool probe".to_owned()))?
+    .map_err(|_| TunnelError::Gpu("the pool probe body is unreadable or too large".to_owned()))?
+    .to_bytes();
+    serde_json::from_slice(&body)
+        .map_err(|_| TunnelError::Gpu("the pool probe is not valid JSON".to_owned()))
+}
+
+fn validate_info(info: &GpuInfo) -> Result<(), TunnelError> {
+    if !valid_pool_slug(&info.team_slug) {
+        return Err(TunnelError::Gpu("invalid team slug".to_owned()));
+    }
+    if info.gpus.is_empty() || info.gpus.len() > MAX_GPUS_PER_NODE {
+        return Err(TunnelError::Gpu("invalid GPU list".to_owned()));
+    }
+    if info.max_jobs == 0 || info.max_jobs > MAX_JOBS_PER_NODE {
+        return Err(TunnelError::Gpu("invalid max jobs".to_owned()));
+    }
+    let mut seen = Vec::new();
+    for gpu in &info.gpus {
+        if seen.contains(&gpu.index) {
+            return Err(TunnelError::Gpu("duplicate GPU index".to_owned()));
+        }
+        seen.push(gpu.index);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reverse_core::wire::GpuDevice;
+
+    fn info() -> GpuInfo {
+        GpuInfo {
+            team_slug: "team-a".to_owned(),
+            gpus: vec![GpuDevice {
+                index: 0,
+                name: "GPU".to_owned(),
+                vram_mb: 1024,
+            }],
+            max_jobs: 2,
+        }
+    }
+
+    #[test]
+    fn a_pool_probe_is_validated_before_use() {
+        assert!(validate_info(&info()).is_ok());
+        let mut bad = info();
+        bad.team_slug = "Team-a".to_owned();
+        assert!(validate_info(&bad).is_err());
+        let mut bad = info();
+        bad.gpus.clear();
+        assert!(validate_info(&bad).is_err());
+        let mut bad = info();
+        bad.gpus.push(bad.gpus[0].clone());
+        assert!(validate_info(&bad).is_err());
+        let mut bad = info();
+        bad.max_jobs = 0;
+        assert!(validate_info(&bad).is_err());
+    }
+}

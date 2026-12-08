@@ -4,12 +4,13 @@ members = [
     "crates/reverse-core",
     "crates/reverse-agent",
     "crates/reverse-relay",
+    "crates/reverse-gpu",
 ]
 # validation/ holds deliberately unversioned stacks (see AGENTS.md section 10).
 exclude = ["validation"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -48,6 +49,7 @@ zeroize = "1.8.1"
 reverse-core = { path = "crates/reverse-core" }
 reverse-agent = { path = "crates/reverse-agent" }
 reverse-relay = { path = "crates/reverse-relay" }
+reverse-gpu = { path = "crates/reverse-gpu" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

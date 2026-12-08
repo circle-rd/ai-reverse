@@ -310,15 +310,24 @@ crates/
 | `reverse-core/forward.rs` | Tunnel allowlist: routes, headers, error shapes | engine specifics |
 | `reverse-agent/config.rs` | `AGENT_*` validation, typed `Config` | protocol logic |
 | `reverse-agent/auth.rs` | Device flow, token refresh, credential acquisition | request proxying |
-| `reverse-agent/tunnel.rs` | Connection lifecycle and backoff | route policy |
+| `reverse-agent/node.rs` | Reusable node config: device-flow settings and tunnel limits | engine or route policy |
+| `reverse-agent/tunnel.rs` | Connection lifecycle and backoff, generic over a `TunnelHandler` | route policy |
 | `reverse-agent/proxy.rs` | Serving the allowlisted routes | engine authentication |
 | `reverse-agent/upstream.rs` | Engine client and key injection | model routing |
 | `reverse-agent/catalog.rs` | Hub metadata lookup and tag mapping | engine or relay policy |
+| `reverse-gpu/config.rs` | `GPU_*` validation, typed `Config` | job protocol or container argv |
+| `reverse-gpu/jobs.rs` | Admission, slots, cancellation and event lifecycle | container argv |
+| `reverse-gpu/runtime.rs` | Rootless sandbox argv, stdin/stdout streaming | job admission or auth |
+| `reverse-gpu/handler.rs` | The `/_agent/gpu*` surface served through the tunnel | container lifecycle |
 | `reverse-relay/config.rs` | `RELAY_*` validation, typed `Config` | agent or auth-service policy |
 | `reverse-relay/tunnel_server.rs` | Tunnel upgrade and per-agent model polling | LiteLLM policy |
 | `reverse-relay/litellm.rs` | LiteLLM admin client | request proxying |
 | `reverse-relay/reconcile.rs` | Desired vs actual deployments | route policy |
 | `main.rs` | Startup and shutdown | domain logic |
+
+`reverse-gpu` reuses `reverse-agent`'s device flow and tunnel through
+`reverse_agent::node::NodeConfig` and `reverse_agent::tunnel::run_with`; it does
+not copy the connection loop. Its own modules are listed in the table above.
 
 ### File size limits
 
@@ -524,3 +533,26 @@ Undocumented exceptions are defects.
    benefit); a Debian slim base with a shell.
 6. **Revisit:** if the engines expose GPU figures themselves, or if nvtop can be built
    without its system libraries.
+
+### E4 — The GPU node runs on the host, not as a container
+
+1. **Rule relaxed:** every service runs as a `cap_drop: ALL`, read-only,
+   distroless (or `scratch`) container.
+2. **Why:** `reverse-gpu` must start one rootless container per job, so it needs a
+   container runtime and a user namespace. Sockets are never mounted into it.
+3. **Risk/impact:** the node is installed on the host as an unprivileged user with
+   rootless Podman and NVIDIA CDI; a compromise of the node is a compromise of
+   that user, not of a container boundary.
+4. **Mitigation:** systemd `--user` unit, no docker/podman socket mount, the node
+   only spawns the pinned image with `--network=none`, `--read-only`,
+   `--cap-drop=ALL`, `no-new-privileges`, no host volume, memory/CPU/PID limits and
+   the granted `nvidia.com/gpu=<idx>` devices. The image entrypoint never sees the
+   user's token or identity.
+5. **Rejected alternatives:** mounting the Docker socket (host-equivalent
+   privilege); running the node in a container with `--privileged` (same problem);
+   a daemon-based runner such as Docker with its usual socket, which reintroduces
+   a host-privileged socket to reach the devices. The chosen runtime, rootless
+   Podman, is daemonless, which is exactly why it is the exception's mitigation.
+6. **Revisit:** if a socketless, daemonless CDI runner other than rootless
+   Podman matures, or if the node can be packaged as a purely unprivileged
+   container without a host runtime.

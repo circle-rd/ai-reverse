@@ -5,3 +5,5 @@
 .env.*
 !.env.example
 /validation/
+
+__pycache__/

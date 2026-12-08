@@ -25,6 +25,9 @@ pub const RESPONSE_HEADERS: [HeaderName; 3] =
 
 /// Whether an OpenAI-compatible route may be proxied. Queries are never forwarded.
 ///
+/// The GPU node's `/_agent/gpu*` routes are relay-initiated and deliberately
+/// absent here: nothing a chat consumer sends through the tunnel reaches them.
+///
 /// Video follows the OpenAI Videos surface as LiteLLM proxies it (`/v1/videos`, its
 /// `{id}`, `{id}/content`, `{id}/remix`, `edits`, `extensions` and `characters`), which is
 /// also the surface the Alzeo video lane serves. Realtime websockets are not forwarded.

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use http::{StatusCode, header};
 use reqwest::{Client, redirect};
-use reverse_core::inventory::{InventoryAnswer, InventorySnapshot, ModelSettings};
+use reverse_core::inventory::{GpuSettings, InventoryAnswer, InventorySnapshot, ModelSettings};
 use reverse_core::shutdown::triggered;
 use ring::hmac;
 use tokio::sync::watch;
@@ -19,6 +19,7 @@ use tokio::time::{MissedTickBehavior, interval};
 
 use crate::config::InventoryConfig;
 use crate::error::InventoryError;
+use crate::gpu::registry::GpuRegistry;
 use crate::registry::Registry;
 
 const SIGNATURE_HEADER: &str = "x-relay-signature";
@@ -57,12 +58,14 @@ impl Inventory {
     async fn push(
         &self,
         nodes: Vec<reverse_core::inventory::InventoryNode>,
+        gpu_nodes: Vec<reverse_core::inventory::InventoryGpuNode>,
         generated_at: u64,
-    ) -> Result<BTreeMap<String, ModelSettings>, InventoryError> {
+    ) -> Result<ResolvedSettings, InventoryError> {
         let body = serde_json::to_vec(&InventorySnapshot {
             relay_id: self.relay_id.clone(),
             generated_at,
             nodes,
+            gpu_nodes,
         })?;
         let timestamp = unix_seconds()?;
         let mut response = self
@@ -96,11 +99,16 @@ fn signature(key: &hmac::Key, timestamp: u64, body: &[u8]) -> String {
     format!("t={timestamp},v1={hex}")
 }
 
+/// The model settings keyed by published name, and the GPU settings if any.
+type ResolvedSettings = (BTreeMap<String, ModelSettings>, Option<Vec<GpuSettings>>);
+
 /// Validates the answer and keys the settings by published name.
 ///
-/// One invalid entry rejects the whole answer: the caller keeps what it had, because dropping
-/// a bad entry would silently serve that model unpriced.
-fn settings_of(answer: &[u8]) -> Result<BTreeMap<String, ModelSettings>, InventoryError> {
+/// One invalid model entry rejects the whole answer: the caller keeps what it had, because
+/// dropping a bad entry would silently serve that model unpriced. The GPU entries are checked
+/// separately: an invalid GPU entry is rejected and the previous pool prices are kept, but the
+/// model settings are still applied.
+fn settings_of(answer: &[u8]) -> Result<ResolvedSettings, InventoryError> {
     let answer: InventoryAnswer =
         serde_json::from_slice(answer).map_err(|e| InventoryError::Answer(e.to_string()))?;
     if answer.settings.len() > MAX_SETTINGS {
@@ -119,7 +127,41 @@ fn settings_of(answer: &[u8]) -> Result<BTreeMap<String, ModelSettings>, Invento
             return Err(InventoryError::Answer("a model appears twice".to_owned()));
         }
     }
-    Ok(settings)
+    let gpu_settings = match answer.gpu_settings {
+        None => None,
+        Some(entries) => match validate_gpu_settings(&entries) {
+            Ok(valid) => Some(valid),
+            Err(error) => {
+                tracing::warn!(%error, "inventory.gpu_settings_rejected");
+                None
+            }
+        },
+    };
+    Ok((settings, gpu_settings))
+}
+
+/// Rejects duplicate teams, invalid slugs and a zero device cap.
+fn validate_gpu_settings(entries: &[GpuSettings]) -> Result<Vec<GpuSettings>, InventoryError> {
+    if entries.len() > MAX_SETTINGS {
+        return Err(InventoryError::Answer("too many GPU settings".to_owned()));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in entries {
+        if !reverse_core::wire::valid_pool_slug(&entry.team_slug) {
+            return Err(InventoryError::Answer("invalid GPU pool slug".to_owned()));
+        }
+        if entry.max_gpus == 0 {
+            return Err(InventoryError::Answer(
+                "a GPU pool may not have 0 GPUs".to_owned(),
+            ));
+        }
+        if !seen.insert(entry.team_slug.as_str()) {
+            return Err(InventoryError::Answer(
+                "a GPU pool appears twice".to_owned(),
+            ));
+        }
+    }
+    Ok(entries.to_vec())
 }
 
 fn unix_seconds() -> Result<u64, InventoryError> {
@@ -144,6 +186,7 @@ fn unix_millis() -> Result<u64, InventoryError> {
 pub async fn run(
     inventory: Inventory,
     registry: Arc<Registry>,
+    gpu: Option<Arc<GpuRegistry>>,
     every: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -156,6 +199,12 @@ pub async fn run(
         tokio::select! {
             _ = ticker.tick() => {}
             () = registry.inventory_changed() => {}
+            () = async {
+                match &gpu {
+                    Some(gpu) => gpu.inventory_changed().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
             () = triggered(&mut shutdown) => break,
         }
         if let Some(at) = last_push {
@@ -176,18 +225,31 @@ pub async fn run(
             }
         };
         last = stamp;
-        match inventory.push(registry.inventory_nodes(), stamp).await {
-            Ok(settings) => {
+        let gpu_nodes = gpu.as_ref().map_or_else(Vec::new, |gpu| gpu.snapshot());
+        match inventory
+            .push(registry.inventory_nodes(), gpu_nodes, stamp)
+            .await
+        {
+            Ok((settings, gpu_settings)) => {
                 let count = settings.len();
                 if registry.set_settings(settings) {
                     tracing::info!(models = count, "inventory.settings_changed");
+                }
+                if let (Some(gpu), Some(entries)) = (&gpu, &gpu_settings)
+                    && gpu.set_settings(entries)
+                {
+                    tracing::info!(pools = entries.len(), "inventory.gpu_settings_changed");
                 }
             }
             Err(error) => tracing::warn!(%error, "inventory.push_failed"),
         }
         last_push = Some(Instant::now());
     }
-    let goodbye = inventory.push(Vec::new(), last.max(unix_millis().unwrap_or(0)) + 1);
+    let goodbye = inventory.push(
+        Vec::new(),
+        Vec::new(),
+        last.max(unix_millis().unwrap_or(0)) + 1,
+    );
     match tokio::time::timeout(FINAL_PUSH_TIMEOUT, goodbye).await {
         Ok(Ok(_)) => tracing::info!("inventory.cleared"),
         Ok(Err(error)) => tracing::warn!(%error, "inventory.clear_failed"),
@@ -223,9 +285,34 @@ mod tests {
         let answer = br#"{"changed":true,"settings":[
             {"model":"u-a/m","maxSlots":2,"pricing":{"inputUsdPerMtok":"0.3","outputUsdPerMtok":"1.2"}},
             {"model":"u-a/n"}]}"#;
-        let settings = settings_of(answer).unwrap();
+        let (settings, gpu) = settings_of(answer).unwrap();
         assert_eq!(settings.len(), 1);
         assert_eq!(settings["u-a/m"].max_slots, Some(2));
+        assert_eq!(gpu, None);
+    }
+
+    #[test]
+    fn gpu_settings_are_validated_separately_from_model_settings() {
+        let answer = br#"{"settings":[{"model":"u-a/m","maxSlots":2}],"gpuSettings":[{"teamSlug":"team-a","priceUsdPerGpuHour":"0.50"}]}"#;
+        let (settings, gpu) = settings_of(answer).unwrap();
+        assert_eq!(settings.len(), 1);
+        let gpu = gpu.expect("gpu settings present");
+        assert_eq!(gpu[0].team_slug, "team-a");
+        assert_eq!(gpu[0].max_gpus, 8, "maxGpus defaults to 8");
+        assert_eq!(gpu[0].price_usd_per_gpu_hour.as_str(), "0.50");
+    }
+
+    #[test]
+    fn an_invalid_gpu_entry_keeps_model_settings_but_drops_gpu_settings() {
+        for bad in [
+            r#"{"settings":[{"model":"u-a/m","maxSlots":2}],"gpuSettings":[{"teamSlug":"team-a","priceUsdPerGpuHour":"0.5","maxGpus":0}]}"#,
+            r#"{"settings":[{"model":"u-a/m","maxSlots":2}],"gpuSettings":[{"teamSlug":"Not A Slug","priceUsdPerGpuHour":"0.5"}]}"#,
+            r#"{"settings":[{"model":"u-a/m","maxSlots":2}],"gpuSettings":[{"teamSlug":"a","priceUsdPerGpuHour":"0.5"},{"teamSlug":"a","priceUsdPerGpuHour":"0.5"}]}"#,
+        ] {
+            let (settings, gpu) = settings_of(bad.as_bytes()).unwrap();
+            assert_eq!(settings.len(), 1, "model settings must still apply");
+            assert_eq!(gpu, None, "invalid gpu settings must be dropped");
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@ use reverse_core::secret::SecretString;
 
 const DEFAULT_MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_AUTH_SCOPE: &str = "tunnel:serve";
+const DEFAULT_GPU_SCOPE: &str = "gpu:serve";
 
 /// The client the relay authenticates as when it tells auth-service the models changed.
 #[derive(Debug, Clone)]
@@ -17,6 +18,29 @@ pub struct CatalogueCredentials {
     pub client_id: String,
     /// Client secret, from `RELAY_CATALOGUE_CLIENT_SECRET` or its `_FILE` form.
     pub client_secret: SecretString,
+}
+
+/// Machine identity and limits of the GPU sharing feature.
+#[derive(Debug, Clone)]
+pub struct GpuConfig {
+    /// Confidential client the relay uses for the GPU and wallet machine routes.
+    pub client_id: String,
+    /// Its secret.
+    pub client_secret: SecretString,
+    /// Concurrent leases one consumer may hold.
+    pub max_per_user: usize,
+    /// Bounded wait queue per pool.
+    pub max_queue: usize,
+    /// How long a submission waits for a free node.
+    pub queue_wait: Duration,
+    /// Billing period while a job runs.
+    pub billing_tick: Duration,
+    /// Hard cap on a job's requested timeout.
+    pub lease_cap: Duration,
+    /// Largest public job body.
+    pub max_job_bytes: usize,
+    /// Where a consumer tops up; included in the 402 answer when set.
+    pub topup_url: Option<String>,
 }
 
 /// Where the relay pushes its inventory and receives the owners' settings.
@@ -55,8 +79,12 @@ pub struct Config {
     pub auth_issuer: String,
     /// Audience every tunnel token must carry; defaults to the public URL.
     pub auth_audience: String,
-    /// Scope every tunnel token must carry.
+    /// Scope every model tunnel token must carry.
     pub auth_scope: String,
+    /// Scope every GPU tunnel token must carry.
+    pub gpu_scope: String,
+    /// GPU sharing; `None` refuses GPU tunnels and the public GPU API.
+    pub gpu: Option<GpuConfig>,
     /// LiteLLM provider prefix of registered deployments.
     pub litellm_provider: String,
     /// Interval between polls of each agent's model list.
@@ -127,11 +155,38 @@ impl Config {
             ));
         }
 
+        let gpu_scope = env
+            .optional("RELAY_GPU_SCOPE")?
+            .unwrap_or_else(|| DEFAULT_GPU_SCOPE.to_owned());
+        if gpu_scope.is_empty()
+            || gpu_scope.split(' ').count() != 1
+            || !gpu_scope.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(ConfigError::invalid(
+                "RELAY_GPU_SCOPE",
+                "expected a single scope token",
+            ));
+        }
+        if gpu_scope == auth_scope {
+            return Err(ConfigError::invalid(
+                "RELAY_GPU_SCOPE",
+                "must differ from RELAY_AUTH_SCOPE; a node serving both kinds of tunnel would be ambiguous",
+            ));
+        }
+
         let management_key = match env.secret("RELAY_LITELLM_API_KEY")? {
             Some(key) => (key, false),
             None => (env.required_secret("RELAY_LITELLM_MASTER_KEY")?, true),
         };
 
+        let inventory = inventory_config(env)?;
+        let gpu = gpu_config(env)?;
+        if gpu.is_some() && inventory.is_none() {
+            return Err(ConfigError::invalid(
+                "RELAY_INVENTORY_URL",
+                "GPU sharing requires the inventory channel so pool prices are published",
+            ));
+        }
         Ok(Self {
             tunnel_listen: socket_addr(env, "RELAY_TUNNEL_LISTEN")?,
             api_listen: socket_addr(env, "RELAY_API_LISTEN")?,
@@ -144,6 +199,8 @@ impl Config {
             auth_issuer: parse_https_url("RELAY_AUTH_ISSUER", &env.required("RELAY_AUTH_ISSUER")?)?,
             auth_audience,
             auth_scope,
+            gpu_scope,
+            gpu,
             litellm_provider: provider(env)?,
             models_poll,
             deregister_grace,
@@ -166,8 +223,59 @@ impl Config {
             auth_lockout: env.duration_secs("RELAY_AUTH_LOCKOUT_SECS", 60)?,
             trust_forwarded_for: env.flag("RELAY_TRUST_FORWARDED_FOR")?,
             catalogue: catalogue_credentials(env)?,
-            inventory: inventory_config(env)?,
+            inventory,
         })
+    }
+}
+
+fn gpu_config<F: Fn(&str) -> Option<String>>(
+    env: &Env<F>,
+) -> Result<Option<GpuConfig>, ConfigError> {
+    let client_id = env.optional("RELAY_GPU_CLIENT_ID")?;
+    let client_secret = env.secret("RELAY_GPU_CLIENT_SECRET")?;
+    match (client_id, client_secret) {
+        (None, None) => Ok(None),
+        (Some(client_id), Some(client_secret)) => {
+            if client_id.trim().is_empty() {
+                return Err(ConfigError::invalid(
+                    "RELAY_GPU_CLIENT_ID",
+                    "must not be empty",
+                ));
+            }
+            let max_per_user = env.bytes("RELAY_GPU_MAX_PER_USER", 2)?;
+            if max_per_user == 0 || max_per_user > 64 {
+                return Err(ConfigError::invalid(
+                    "RELAY_GPU_MAX_PER_USER",
+                    "must be between 1 and 64",
+                ));
+            }
+            let max_queue = env.bytes("RELAY_GPU_MAX_QUEUE", 64)?;
+            if max_queue == 0 || max_queue > 10_000 {
+                return Err(ConfigError::invalid(
+                    "RELAY_GPU_MAX_QUEUE",
+                    "must be between 1 and 10000",
+                ));
+            }
+            let topup_url = match env.optional("RELAY_GPU_TOPUP_URL")? {
+                Some(raw) => Some(parse_https_url("RELAY_GPU_TOPUP_URL", &raw)?),
+                None => None,
+            };
+            Ok(Some(GpuConfig {
+                client_id: client_id.trim().to_owned(),
+                client_secret,
+                max_per_user,
+                max_queue,
+                queue_wait: env.duration_secs("RELAY_GPU_QUEUE_WAIT_SECS", 300)?,
+                billing_tick: env.duration_secs("RELAY_GPU_BILLING_TICK_SECS", 60)?,
+                lease_cap: env.duration_secs("RELAY_GPU_LEASE_CAP_SECS", 3600)?,
+                max_job_bytes: env.bytes("RELAY_GPU_MAX_JOB_BYTES", 16 * 1024 * 1024)?,
+                topup_url,
+            }))
+        }
+        _ => Err(ConfigError::invalid(
+            "RELAY_GPU_CLIENT_ID",
+            "RELAY_GPU_CLIENT_ID and RELAY_GPU_CLIENT_SECRET must be set together",
+        )),
     }
 }
 
@@ -264,6 +372,7 @@ fn parse_https_url(key: &str, raw: &str) -> Result<String, ConfigError> {
     if !acceptable
         || url.host_str().is_none()
         || !url.username().is_empty()
+        || url.password().is_some()
         || url.query().is_some()
     {
         return Err(ConfigError::invalid(
@@ -465,6 +574,21 @@ mod tests {
     }
 
     #[test]
+    fn the_gpu_scope_must_be_a_single_token_different_from_the_model_scope() {
+        let mut pairs = BASE.to_vec();
+        pairs.push(("RELAY_GPU_SCOPE", "gpu:serve gpu:execute"));
+        assert!(load(&pairs).is_err());
+
+        let mut pairs = BASE.to_vec();
+        pairs.push(("RELAY_GPU_SCOPE", "tunnel:serve"));
+        assert!(load(&pairs).is_err());
+
+        let mut pairs = BASE.to_vec();
+        pairs.push(("RELAY_GPU_SCOPE", "gpu:serve"));
+        assert!(load(&pairs).is_ok());
+    }
+
+    #[test]
     fn grace_must_cover_two_polls() {
         let mut pairs = BASE.to_vec();
         pairs.push(("RELAY_MODELS_POLL_SECS", "20"));
@@ -513,6 +637,54 @@ mod tests {
         );
         assert_eq!(inventory.relay_id, "relay-eu-1");
         assert_eq!(inventory.interval, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn gpu_requires_the_inventory_channel() {
+        let mut pairs = BASE.to_vec();
+        pairs.extend([
+            ("RELAY_GPU_CLIENT_ID", "reverse-relay"),
+            ("RELAY_GPU_CLIENT_SECRET", "secret"),
+        ]);
+        assert!(load(&pairs).is_err());
+        pairs.extend([
+            ("RELAY_INVENTORY_URL", "http://127.0.0.1:9001"),
+            ("RELAY_INVENTORY_SECRET", "secret"),
+            ("RELAY_INVENTORY_RELAY_ID", "relay-eu-1"),
+        ]);
+        assert!(load(&pairs).is_ok());
+    }
+
+    #[test]
+    fn gpu_is_off_by_default_and_complete_when_on() {
+        assert!(load(&BASE).unwrap().gpu.is_none());
+        let mut pairs = BASE.to_vec();
+        pairs.extend([
+            ("RELAY_GPU_CLIENT_ID", "reverse-relay"),
+            ("RELAY_GPU_CLIENT_SECRET", "secret"),
+            ("RELAY_INVENTORY_URL", "http://127.0.0.1:9001"),
+            ("RELAY_INVENTORY_SECRET", "secret"),
+            ("RELAY_INVENTORY_RELAY_ID", "relay-eu-1"),
+        ]);
+        let cfg = load(&pairs).unwrap();
+        let gpu = cfg.gpu.unwrap();
+        assert_eq!(gpu.max_per_user, 2);
+        assert_eq!(gpu.max_queue, 64);
+        assert_eq!(cfg.gpu_scope, "gpu:serve");
+        assert!(
+            load(&[
+                BASE[0],
+                BASE[1],
+                BASE[2],
+                BASE[3],
+                BASE[4],
+                BASE[5],
+                BASE[6],
+                BASE[7],
+                ("RELAY_GPU_CLIENT_ID", "reverse-relay"),
+            ])
+            .is_err()
+        );
     }
 
     #[test]
