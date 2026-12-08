@@ -286,7 +286,15 @@ async fn run_job(
 const EVENT_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn send(events: &mpsc::Sender<GpuEvent>, event: GpuEvent) {
-    let _ = tokio::time::timeout(EVENT_SEND_TIMEOUT, events.send(event)).await;
+    match tokio::time::timeout(EVENT_SEND_TIMEOUT, events.send(event)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            tracing::debug!("gpu.event_dropped_no_consumer");
+        }
+        Err(_) => {
+            tracing::warn!("gpu.event_dropped_timeout");
+        }
+    }
 }
 
 fn timeout_error() -> GpuEvent {

@@ -589,7 +589,7 @@ for a dry run.
 The relay only serves GPU pools when it has the `RELAY_GPU_*` credentials above
 and the owner-settings channel (`RELAY_INVENTORY_*`): pools, prices per GPU-hour
 and the per-pool device limit all arrive in the inventory answer. On the relay the
-GPU surface is `POST /gpu/v1/pools/{slug}/jobs` and `POST /gpu/v1/jobs/{lease}/cancel`
+GPU surface is `POST /gpu/v1/pools/{slug}/jobs` and `DELETE /gpu/v1/jobs/{lease}`
 under the normal API listener; consumers need the `gpu:execute` scope. Leases are
 billed per GPU-second of real time in wallet ticks (`RELAY_GPU_BILLING_TICK_SECS`);
 a job whose debit fails three ticks in a row is cancelled and its node is told to

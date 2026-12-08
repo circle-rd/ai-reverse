@@ -33,6 +33,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Relay: a debit that fails and is retried charges the same idempotency window,
   so a window is never charged twice; the lease counter excludes nothing and the
   usage record sums the rounded amounts actually debited.
+- `reverse-gpu`: a terminal event that cannot be delivered within the send
+  timeout is logged instead of vanishing silently, the host probe runs off the
+  async workers, and a crashed probe is reported as such.
 - Relay: a job whose submit fails after the node may have started it is now
   cancelled on the node; a body read timeout returns 408 (only a body larger
   than the cap returns 413); cancellation waits for the node to stop the sandbox,

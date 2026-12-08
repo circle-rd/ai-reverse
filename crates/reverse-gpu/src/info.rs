@@ -22,6 +22,9 @@ pub enum GpuInfoError {
     /// The driver tools could not describe the devices.
     #[error("the NVIDIA driver could not describe its devices")]
     Driver,
+    /// The host probe itself failed to run.
+    #[error("the host probe failed: {0}")]
+    Probe(String),
 }
 
 /// Builds the pool description for the configured devices.
@@ -31,7 +34,10 @@ pub enum GpuInfoError {
 /// node falls back to the unified-memory share per configured index. A failing
 /// or absent driver is an error, never a silent fallback.
 pub async fn probe(team: &str, max_jobs: u32, allowed: &[u32]) -> Result<GpuInfo, GpuInfoError> {
-    let detected = reverse_agent::hardware::detect(Path::new("/"));
+    // Synchronous filesystem reads stay off the async runtime.
+    let detected = tokio::task::spawn_blocking(|| reverse_agent::hardware::detect(Path::new("/")))
+        .await
+        .map_err(|error| GpuInfoError::Probe(error.to_string()))?;
     let parsed = nvidia_smi_devices().await;
     let devices = select_devices(allowed, parsed, &detected)?;
     if devices.is_empty() {

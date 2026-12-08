@@ -12,19 +12,29 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # whole package graph is then reproducible without per-package versions.
 # Fails the build if the sources layout is not understood instead of
 # silently installing unpinned packages.
+# Note: snapshot.ubuntu.com requires no authentication for the `ubuntu` tree
+# but requires a Launchpad login for `ubuntu-ports` (arm64), so the pinning
+# applies to amd64 only; other architectures keep the live ports archive with a
+# warning instead of failing.
 RUN set -eu; \
     snapshot=20251201T000000Z; \
-    sources=/etc/apt/sources.list.d/ubuntu.sources; \
-    if [ -f "$sources" ]; then \
-        sed -i -E "s|^URIs:.*|URIs: https://snapshot.ubuntu.com/ubuntu/${snapshot}|" "$sources"; \
-    elif [ -f /etc/apt/sources.list ]; then \
-        sed -i -E -e "s|https?://archive.ubuntu.com/ubuntu|https://snapshot.ubuntu.com/ubuntu/${snapshot}|g" \
-                  -e "s|https?://security.ubuntu.com/ubuntu|https://snapshot.ubuntu.com/ubuntu/${snapshot}|g" \
-            /etc/apt/sources.list; \
+    arch="$(dpkg --print-architecture)"; \
+    if [ "$arch" = "amd64" ]; then \
+        target="https://snapshot.ubuntu.com/ubuntu/${snapshot}"; \
+        sources=/etc/apt/sources.list.d/ubuntu.sources; \
+        if [ -f "$sources" ]; then \
+            sed -i -E "s|^URIs:.*|URIs: ${target}|" "$sources"; \
+        elif [ -f /etc/apt/sources.list ]; then \
+            sed -i -E -e "s|https?://archive.ubuntu.com/ubuntu|${target}|g" \
+                      -e "s|https?://security.ubuntu.com/ubuntu|${target}|g" \
+                /etc/apt/sources.list; \
+        else \
+            echo "no apt sources found; refusing to install unpinned packages" >&2; exit 1; \
+        fi; \
+        grep -r "snapshot.ubuntu.com/ubuntu/${snapshot}" /etc/apt/ >/dev/null || { echo "apt snapshot rewrite failed" >&2; exit 1; }; \
     else \
-        echo "no apt sources found; refusing to install unpinned packages" >&2; exit 1; \
+        echo "warning: no anonymous dated snapshot for $arch; using the live ports archive for this build" >&2; \
     fi; \
-    grep -r "snapshot.ubuntu.com/ubuntu/${snapshot}" /etc/apt/ >/dev/null || { echo "apt snapshot rewrite failed" >&2; exit 1; }; \
     apt-get update \
     && apt-get install --no-install-recommends --yes python3 python3-pip \
     && rm -rf /var/lib/apt/lists/*

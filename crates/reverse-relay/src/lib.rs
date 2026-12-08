@@ -72,7 +72,11 @@ impl Relay {
         };
         let gpu = match &config.gpu {
             Some(gpu) => Some(GpuRuntime {
-                registry: GpuRegistry::new(gpu.lease_cap.mul_f64(2.0)),
+                registry: GpuRegistry::new(
+                    gpu.lease_cap
+                        .saturating_mul(2)
+                        .saturating_add(std::time::Duration::from_secs(120)),
+                ),
                 machine: Arc::new(
                     MachineClient::new(
                         &config.auth_issuer,

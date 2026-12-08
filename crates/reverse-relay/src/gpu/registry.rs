@@ -74,8 +74,10 @@ pub struct GpuRegistry {
     pub(super) inner: Mutex<Inner>,
     pub(super) changed: Notify,
     pub(super) inventory_changed: Notify,
-    /// How long a lease may outlive its job; a reconnected node's leftover
-    /// leases are released after this bound.
+    /// How long a lease may outlive its job; leases of crashed jobs are
+    /// reclaimed after this bound. Callers should pass at least twice the
+    /// lease cap plus the relay-side shutdown margin (cancel timeout plus
+    /// drain), so a lease cannot expire while its sandbox is still running.
     pub(super) lease_ttl: std::time::Duration,
 }
 
