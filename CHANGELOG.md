@@ -17,6 +17,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `reverse-gpu` image runner: the kernel now writes the result JSON to the
   sandbox filesystem and the runner reads it back, instead of parsing the
   kernel's repr of the payload, which produced unparseable frames.
+- `reverse-gpu`: a `gpu:serve` scope list missing `gpu:serve` or containing
+  `tunnel:serve` is refused at startup; a zero `GPU_*` limit now names the
+  offending variable; `GPU_MAX_JOB_BYTES` now defaults to the size of the
+  base64-encoded args cap plus the code cap.
+- `reverse-gpu`: `nvidia-smi` is time-bounded and its failures no longer fall
+  back to fabricated devices; a GB10 (`[N/A]` memory) still gets its share of
+  system memory, and malformed rows are skipped, not fatal.
+- Relay: GPU tunnels count against `RELAY_MAX_TUNNELS_PER_USER` while they are
+  still registering, not only after registration; the GPU scope must be a single
+  token different from `RELAY_AUTH_SCOPE`; GPU pool settings in the inventory
+  answer are validated independently of the model settings (an invalid entry is
+  dropped, model pricing still applies), and a missing `gpuSettings` leaves the
+  pool prices untouched.
+- Relay: a debit that fails and is retried charges the same idempotency window,
+  so a window is never charged twice; the lease counter excludes nothing and the
+  usage record sums the rounded amounts actually debited.
+- Relay: a job whose submit fails after the node may have started it is now
+  cancelled on the node; a body read timeout returns 408 (only a body larger
+  than the cap returns 413); cancellation waits for the node to stop the sandbox,
+  and a cancel the node never confirms retains the lease instead of releasing
+  the GPUs.
+- Reconnecting a GPU node keeps the leases it held (they are released when they
+  would have expired, or when the job reports back), and a job that never reports
+  is reclaimed once the lease TTL passes, instead of freeing the device under a
+  running job.
 - Relay: a job whose wallet debit keeps failing (three consecutive ticks) is
   cancelled and its GPUs released, instead of running on unpaid; a single
   transient failure no longer stops a job.
@@ -37,7 +62,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   attach/pool sync at tunnel open, a pool registry with leases and prices, the
   public `POST /gpu/v1/pools/{slug}/jobs` and `DELETE /gpu/v1/jobs/{id}` routes,
   offline `gpu:execute` verification, wallet `canSpend` and debits, one provider
-  usage record per completed paid job (free pools are not billed and record no
+  usage record per paid job that accrued cost, including jobs cancelled by timeout,
+  tunnel loss or repeated debit failure (free pools are not billed and record no
   usage), and GPU nodes/prices in the signed inventory.
 - `reverse-core`: GPU wire types (`GpuInfo`, `GpuJobRequest`, `GpuEvent`,
   `GpuJobSubmission`), `TunnelKind` and the GPU inventory fields.

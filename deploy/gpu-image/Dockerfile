@@ -8,14 +8,30 @@ ENV DEBIAN_FRONTEND=noninteractive \
     TMPDIR=/work \
     HOME=/work
 
-RUN apt-get update \
+# Ubuntu packages are pinned by pointing the archive at a dated snapshot; the
+# whole package graph is then reproducible without per-package versions.
+# Fails the build if the sources layout is not understood instead of
+# silently installing unpinned packages.
+RUN set -eu; \
+    snapshot=20251201T000000Z; \
+    sources=/etc/apt/sources.list.d/ubuntu.sources; \
+    if [ -f "$sources" ]; then \
+        sed -i -E "s|^URIs:.*|URIs: https://snapshot.ubuntu.com/ubuntu/${snapshot}|" "$sources"; \
+    elif [ -f /etc/apt/sources.list ]; then \
+        sed -i -E -e "s|https?://archive.ubuntu.com/ubuntu|https://snapshot.ubuntu.com/ubuntu/${snapshot}|g" \
+                  -e "s|https?://security.ubuntu.com/ubuntu|https://snapshot.ubuntu.com/ubuntu/${snapshot}|g" \
+            /etc/apt/sources.list; \
+    else \
+        echo "no apt sources found; refusing to install unpinned packages" >&2; exit 1; \
+    fi; \
+    grep -r "snapshot.ubuntu.com/ubuntu/${snapshot}" /etc/apt/ >/dev/null || { echo "apt snapshot rewrite failed" >&2; exit 1; }; \
+    apt-get update \
     && apt-get install --no-install-recommends --yes python3 python3-pip \
-    && rm -rf /var/lib/apt/lists/* \
-    && pip3 install --no-cache-dir --break-system-packages \
-        "jupyter_client==8.6.3" \
-        "ipykernel==6.29.5" \
-        "numpy==2.1.3" \
-        "safetensors==0.4.5"
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt /opt/runner/requirements.txt
+RUN pip3 install --no-cache-dir --no-compile --require-hashes --break-system-packages \
+        -r /opt/runner/requirements.txt
 
 COPY runner.py /opt/runner/runner.py
 

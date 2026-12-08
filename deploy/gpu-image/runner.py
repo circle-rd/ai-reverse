@@ -156,7 +156,8 @@ def program(job: dict[str, Any]) -> str:
 
 def run(job: dict[str, Any]) -> int:
     text = program(job)
-    os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in job.get("gpuIndexes", []))
+    # The container sees only the granted devices through CDI, renumbered from
+    # zero. Setting CUDA_VISIBLE_DEVICES to host indexes would map to nothing.
     connection = os.path.join(tempfile.mkdtemp(prefix="kernel-"), "connection.json")
     manager = KernelManager(kernel_name="python3")
     manager.connection_file = connection
@@ -217,10 +218,12 @@ def run(job: dict[str, Any]) -> int:
                 )
             else:
                 if len(raw) > MAX_RESULT_RAW:
+                    failed = True
                     emit({"type": "error", "ename": "ResultTooLarge", "evalue": "the result exceeds the frame limit", "traceback": []})
                 else:
                     encoded = b64encode(raw)
                     if len(encoded) > MAX_RESULT_ENCODED:
+                        failed = True
                         emit({"type": "error", "ename": "ResultTooLarge", "evalue": "the result exceeds the frame limit", "traceback": []})
                     else:
                         emit({"type": "result", "data": encoded})

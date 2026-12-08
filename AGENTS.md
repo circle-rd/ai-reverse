@@ -550,5 +550,9 @@ Undocumented exceptions are defects.
    user's token or identity.
 5. **Rejected alternatives:** mounting the Docker socket (host-equivalent
    privilege); running the node in a container with `--privileged` (same problem);
-   a daemonless runner (none is available for CDI today).
-6. **Revisit:** when a daemonless, socketless CDI runner exists.
+   a daemon-based runner such as Docker with its usual socket, which reintroduces
+   a host-privileged socket to reach the devices. The chosen runtime, rootless
+   Podman, is daemonless, which is exactly why it is the exception's mitigation.
+6. **Revisit:** if a socketless, daemonless CDI runner other than rootless
+   Podman matures, or if the node can be packaged as a purely unprivileged
+   container without a host runtime.

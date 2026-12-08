@@ -291,6 +291,22 @@ Plain-text transport to a non-loopback relay is refused unless
 | `RELAY_INVENTORY_SECRET` | no* | Shared secret that signs each push; `_FILE` form accepted. |
 | `RELAY_INVENTORY_RELAY_ID` | no* | Names this relay: 1 to 63 lowercase letters, digits or dashes. |
 | `RELAY_INVENTORY_INTERVAL_SECS` | no | Interval between pushes, which is also the heartbeat of the live status. Default 15. |
+| `RELAY_GPU_CLIENT_ID` | yes* | Machine client the relay uses to authorize GPU jobs; set with the next one. |
+| `RELAY_GPU_CLIENT_SECRET` | yes* | Its secret; `_FILE` form accepted. Set together with `RELAY_GPU_CLIENT_ID`. |
+| `RELAY_GPU_SCOPE` | no | Single scope a GPU node token must carry. Must differ from `RELAY_AUTH_SCOPE`. Default `gpu:serve`. |
+| `RELAY_GPU_MAX_PER_USER` | no | Concurrent leases one consumer may hold per relay. Default 2. |
+| `RELAY_GPU_MAX_QUEUE` | no | Bounded wait queue per pool. Default 64. |
+| `RELAY_GPU_QUEUE_WAIT_SECS` | no | How long a submission waits for a free node. Default 300. |
+| `RELAY_GPU_BILLING_TICK_SECS` | no | Wallet debit interval. Default 60. |
+| `RELAY_GPU_LEASE_CAP_SECS` | no | Longest a lease is held, in seconds. Default 3600. |
+| `RELAY_GPU_MAX_JOB_BYTES` | no | Largest job body; larger submissions get 413. Default 16777216. |
+| `RELAY_GPU_TOPUP_URL` | no | Where a 402 answer sends the consumer. |
+
+`*` The two `RELAY_GPU_*` client credentials are set together or not at all, and enabling
+GPU sharing requires the inventory settings above (`RELAY_INVENTORY_URL`,
+`RELAY_INVENTORY_SECRET` / `_FILE`, `RELAY_INVENTORY_RELAY_ID`): the relay reads the pool
+prices and device limits the owner approved, and it refuses to start without them. Consumer
+tokens carry `gpu:execute` (the raiversed SDK asks for it); GPU nodes carry `gpu:serve`.
 
 `*` The two catalogue variables are set together or not at all. Without them the
 relay stays silent and auth-service picks up model changes on its 5-minute sync.
@@ -567,6 +583,17 @@ bytes, `.npy` arrays with `allow_pickle=False`); pickle is never used.
 
 `GPU_RUNTIME=fake` accepts jobs without starting a container, which is useful
 for a dry run.
+
+### Relay side
+
+The relay only serves GPU pools when it has the `RELAY_GPU_*` credentials above
+and the owner-settings channel (`RELAY_INVENTORY_*`): pools, prices per GPU-hour
+and the per-pool device limit all arrive in the inventory answer. On the relay the
+GPU surface is `POST /gpu/v1/pools/{slug}/jobs` and `POST /gpu/v1/jobs/{lease}/cancel`
+under the normal API listener; consumers need the `gpu:execute` scope. Leases are
+billed per GPU-second of real time in wallet ticks (`RELAY_GPU_BILLING_TICK_SECS`);
+a job whose debit fails three ticks in a row is cancelled and its node is told to
+stop the sandbox.
 
 ## Run with Cargo
 

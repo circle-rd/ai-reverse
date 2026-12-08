@@ -19,20 +19,20 @@ die() { printf '%s: %s\n' "$SCRIPT_NAME" "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
 
 usage() {
-    cat <<EOF
+    cat <<USAGE
 $SCRIPT_NAME - install the reverse-gpu node for the current user
 
 Usage: $SCRIPT_NAME --team SLUG --image IMAGE [options]
 
   --team SLUG       team (organization) slug; the pool is gpu://<SLUG>
-  --image IMAGE     sandbox image pinned by digest (image@sha256:<64 hex>)
+  --image IMAGE     sandbox image pinned by digest (image[:port]@sha256:<64 hex>)
   --relay URL       relay origin (default: https://relay.circle-cyber.com)
   --issuer URL      identity-provider origin (default: https://auth.circle-cyber.com)
   --binary PATH     reverse-gpu binary (default: target/release/reverse-gpu)
   --indexes LIST    comma-separated NVIDIA indexes (default: 0)
   --max-jobs N      concurrent jobs (default: 2)
   --dry-run         print what would be installed
-EOF
+USAGE
 }
 
 TEAM=""
@@ -61,10 +61,22 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$TEAM" ] || die "--team is required"
+[[ "$TEAM" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "--team must be a lowercase slug: [a-z0-9][a-z0-9-]{0,62}"
 [ -n "$IMAGE" ] || die "--image is required"
-if [[ ! "$IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*@sha256:[0-9a-f]{64}$ ]]; then
-    die "--image must be a pinned image reference (image@sha256:<64 lowercase hex>)"
+if [[ ! "$IMAGE" =~ ^[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._-]+)*@sha256:[0-9a-f]{64}$ ]]; then
+    die "--image must be a pinned image reference (image[:port][/path]@sha256:<64 lowercase hex>)"
 fi
+for url in "$RELAY" "$ISSUER"; do
+    case "$url" in
+        https://*) ;;
+        http://localhost*|http://127.0.0.1*) ;;
+        *) die "origins must be https (http is only allowed for localhost): $url" ;;
+    esac
+done
+[[ "$RELAY" =~ ^https?://[^/]+$ ]] || die "--relay must be an origin (no path), got: $RELAY"
+[[ "$ISSUER" =~ ^https?://[^/]+$ ]] || die "--issuer must be an origin (no path), got: $ISSUER"
+[[ "$INDEXES" =~ ^[0-9]+(,[0-9]+)*$ ]] || die "--indexes must be a comma-separated list of GPU indexes, got: $INDEXES"
+[[ "$MAX_JOBS" =~ ^[1-9][0-9]*$ ]] || die "--max-jobs must be a positive integer, got: $MAX_JOBS"
 [ "$(id -u)" -ne 0 ] || die "run as your own user, not as root"
 [ -x "$BINARY" ] || die "binary not found: $BINARY (build with cargo build --release --locked -p reverse-gpu)"
 command -v podman >/dev/null 2>&1 || die "rootless Podman is required"
@@ -77,7 +89,9 @@ esac
 
 run() {
     if [ "$DRY_RUN" -eq 1 ]; then
-        printf '+ %s\n' "$*"
+        printf '+';
+        printf ' %q' "$@";
+        printf '\n'
     else
         "$@"
     fi
@@ -89,17 +103,18 @@ UNIT_DST="$UNIT_DIR/reverse-gpu.service"
 if [ "$DRY_RUN" -eq 1 ]; then
     printf '+ render %s -> %s\n' "$(dirname "$0")/reverse-gpu.service" "$UNIT_DST"
 else
-    sed "s|@BIN_DIR@|$BIN_DIR|g" "$(dirname "$0")/reverse-gpu.service" > "$UNIT_DST"
+    # Escape sed replacement metacharacters in the path before substituting.
+    bin_dir_escaped="$(printf '%s' "$BIN_DIR" | sed -e 's/[\\&|]/\\&/g')"
+    sed "s|@BIN_DIR@|$bin_dir_escaped|g" "$(dirname "$0")/reverse-gpu.service" > "$UNIT_DST"
     chmod 644 "$UNIT_DST"
 fi
 
-if [ -f "$CONF_DIR/env" ]; then
-    say "keeping existing $CONF_DIR/env"
+# The env file holds no secrets; regenerate it on every run so new flags and a
+# changed image digest actually reach the node.
+if [ "$DRY_RUN" -eq 1 ]; then
+    printf '+ write %s\n' "$CONF_DIR/env"
 else
-    if [ "$DRY_RUN" -eq 1 ]; then
-        printf '+ write %s\n' "$CONF_DIR/env"
-    else
-        cat >"$CONF_DIR/env" <<EOF
+    cat >"$CONF_DIR/env" <<ENV
 GPU_TEAM=$TEAM
 GPU_RELAY_URL=$RELAY
 GPU_AUTH_ISSUER=$ISSUER
@@ -110,15 +125,22 @@ GPU_IMAGE=$IMAGE
 GPU_ALLOWED_INDEXES=$INDEXES
 GPU_MAX_JOBS=$MAX_JOBS
 GPU_RUNTIME=podman
-EOF
-        chmod 600 "$CONF_DIR/env"
-    fi
+ENV
+    chmod 600 "$CONF_DIR/env"
 fi
 
 run systemctl --user daemon-reload
-run systemctl --user enable --now reverse-gpu
+run systemctl --user enable reverse-gpu
+# enable --now does not restart an already-running unit; make upgrades take effect.
+run systemctl --user restart reverse-gpu
 if [ "$DRY_RUN" -eq 0 ]; then
-    loginctl enable-linger "$USER" || say "warning: enable lingering with: sudo loginctl enable-linger $USER"
+    loginctl enable-linger "$(id -un)" || say "warning: enable lingering with: sudo loginctl enable-linger $(id -un)"
+fi
+
+if [ "$DRY_RUN" -eq 1 ]; then
+    say ""
+    say "Dry run complete; nothing was installed or changed."
+    exit 0
 fi
 
 say ""
