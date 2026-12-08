@@ -553,52 +553,39 @@ the same image runs, and the GPU figures stay empty. See
 
 `reverse-gpu` shares the GPUs of one team (`gpu://<team-slug>`). It dials the same
 relay with the same device flow, but asks for the `gpu:serve` scope and serves
-`/_agent/gpu*` through the tunnel. It runs on the host as an unprivileged user
-with rootless Podman and NVIDIA CDI; the Docker/Podman socket is never mounted
-into it (exception E4 in [AGENTS.md](AGENTS.md)).
+`/_agent/gpu*` through the tunnel. It runs as a Docker Compose service from the
+`ai-reverse-gpu` image. The image carries the static binary and the `podman-remote`
+client; it starts each job in a sandbox through the rootless Podman socket of the
+host user, which is mounted into the node (exception E4 in [AGENTS.md](AGENTS.md)).
 
-Builds and publishes of `ai-reverse-agent`, `ai-reverse-relay`, `ai-reverse-gpu`
-and `jupyverse-gpu` are handled by the nightly and release workflows. The GPU
-node image carries only the static `reverse-gpu` binary; the node itself runs on
-the host as a user service, so no Docker or Podman socket is mounted into a
-container. Podman extracts the binary from the digest-pinned image during
-installation, then runs the node with rootless Podman to start isolated job
-containers.
+The reference deployment is [deploy/gpu/compose.yml](deploy/gpu/compose.yml) with
+[deploy/gpu/reverse-gpu.env.example](deploy/gpu/reverse-gpu.env.example). Requirements on
+the host: rootless Podman with its user socket enabled (`systemctl --user enable
+--now podman.socket`), NVIDIA CDI devices in `/etc/cdi`, and lingering enabled for
+the user (`loginctl enable-linger <user>`).
 
-Pull the nightly images to get their immutable digests, then configure the team
-slug and install the node:
+Pin both images by digest, then start the node:
 
 ```sh
-podman pull ghcr.io/circle-rd/ai-reverse-gpu:nightly
-podman inspect --format '{{index .RepoDigests 0}}' ghcr.io/circle-rd/ai-reverse-gpu:nightly
-podman pull ghcr.io/circle-rd/jupyverse-gpu:nightly
-podman inspect --format '{{index .RepoDigests 0}}' ghcr.io/circle-rd/jupyverse-gpu:nightly
-
-export GPU_TEAM=team-a
-export GPU_NODE_IMAGE=ghcr.io/circle-rd/ai-reverse-gpu@sha256:<node-image-digest>
-export GPU_IMAGE=ghcr.io/circle-rd/jupyverse-gpu@sha256:<sandbox-image-digest>
-deploy/gpu/install.sh \\
-  --team "$GPU_TEAM" \\
-  --node-image "$GPU_NODE_IMAGE" \\
-  --image "$GPU_IMAGE" \\
-  --indexes 0
-journalctl --user -u reverse-gpu -f
+cd ~/reverse-gpu
+cp reverse-gpu.env.example .env && chmod 600 .env   # then set the values
+docker compose pull && docker compose up -d
+docker compose logs -f reverse-gpu
 ```
 
-The `GPU_NODE_IMAGE` is the release artifact for the node binary; `GPU_IMAGE` is
-the CUDA sandbox launched for each job. The node image is pulled and the binary
-is copied out before the systemd user service starts. On first start the node
-prints a verification URL and code to stderr; the owner approves it. The refresh
-token is stored with mode 0600 and an `invalid_grant` forgets it and re-enrols.
-Each job runs the pinned sandbox image with `--network=none`, `--read-only`,
-`--cap-drop=ALL`, `no-new-privileges`, no host volume, memory/CPU/PID/tmpfs limits
-and only the granted `nvidia.com/gpu=<idx>` devices. The sandbox image entrypoint
-starts a local ipykernel and emits the NDJSON events; it never sees the caller's
-token, identity or IP. Results cross a safe codec (JSON, base64 bytes, `.npy`
-arrays with `allow_pickle=False`); pickle is never used.
+`GPU_NODE_IMAGE` is the node image; `GPU_IMAGE` is the CUDA sandbox started for each
+job. On first start the node prints a verification URL and code in the logs; the
+owner approves it. The refresh token is stored in `./state` with mode 0600, and an
+`invalid_grant` forgets it and re-enrols. Each job runs the pinned sandbox image with
+`--network=none`, `--read-only`, `--cap-drop=ALL`, `no-new-privileges`, no host
+volume, memory/CPU/PID/tmpfs limits and only the granted `nvidia.com/gpu=<idx>`
+devices. The sandbox entrypoint starts a local ipykernel and emits the NDJSON events;
+it never sees the caller's token, identity or IP. Results cross a safe codec (JSON,
+base64 bytes, `.npy` arrays with `allow_pickle=False`); pickle is never used.
 
 `GPU_RUNTIME=fake` accepts jobs without starting a container, which is useful
 for a dry run.
+
 
 ### Relay side
 
@@ -646,7 +633,7 @@ crates/
 ├── reverse-gpu/     # binary: team GPU pool node, one sandboxed container per job
 └── reverse-relay/   # binary: tunnel termination, token verification, model registrar
 deploy/agent/        # pull-based compose example + .env.example
-deploy/gpu/          # reverse-gpu env example + systemd --user unit
+deploy/gpu/          # reverse-gpu compose.yml + env example
 deploy/gpu-image/    # pinned CUDA image (Jupyverse/ipykernel runner)
 deploy/relay/        # Traefik-ready compose example + .env.example
 ```

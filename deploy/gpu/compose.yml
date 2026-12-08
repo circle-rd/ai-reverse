@@ -1,0 +1,27 @@
+name: reverse-gpu
+
+services:
+  reverse-gpu:
+    image: ${GPU_NODE_IMAGE:?set GPU_NODE_IMAGE in .env to a digest-pinned ai-reverse-gpu image}
+    restart: unless-stopped
+    user: "1000:1000"
+    env_file: .env
+    volumes:
+      - ${PODMAN_SOCKET:-/run/user/1000/podman/podman.sock}:/run/podman/podman.sock
+      - ./state:/state
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: cdi
+              device_ids:
+                - nvidia.com/gpu=gpu0
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"

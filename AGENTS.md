@@ -328,9 +328,9 @@ crates/
 `reverse-gpu` reuses `reverse-agent`'s device flow and tunnel through
 `reverse_agent::node::NodeConfig` and `reverse_agent::tunnel::run_with`; it does
 not copy the connection loop. Its own modules are listed in the table above.
-Its static-binary image is published by the GitHub workflows; installation
-extracts the digest-pinned binary and runs it as a host systemd user service. The
-node itself never runs in a container and no runtime socket is mounted.
+Its image is published by the GitHub workflows and deployed with Docker Compose
+(`deploy/gpu/compose.yml`). The node container mounts only the rootless Podman
+socket of its host user (exception E4).
 
 ### File size limits
 
@@ -456,8 +456,8 @@ private helpers.
 - Release tags are `v*`; the agent, relay, GPU node and GPU sandbox images publish
   `nightly` from manual dispatch and semver plus `latest` from tags, for
   `linux/amd64` and `linux/arm64`. The GPU node image contains the static binary
-  only; it is extracted for host systemd deployment and never runs with a runtime
-  socket.
+  and the `podman-remote` client; it drives the host's rootless Podman socket
+  (exception E4).
   Each release also carries the standalone `deploy.sh` and its `deploy.sh.sha256`;
   the script discovers local engines, renders the compose file, can install a
   `systemd --user` unit (`raiversed-agent.service`) and prints the device-flow URL.
@@ -539,25 +539,24 @@ Undocumented exceptions are defects.
 6. **Revisit:** if the engines expose GPU figures themselves, or if nvtop can be built
    without its system libraries.
 
-### E4 — The GPU node runs on the host, not as a container
+### E4 — The GPU node drives the host's rootless Podman through its socket
 
 1. **Rule relaxed:** every service runs as a `cap_drop: ALL`, read-only,
-   distroless (or `scratch`) container.
-2. **Why:** `reverse-gpu` must start one rootless container per job, so it needs a
-   container runtime and a user namespace. Sockets are never mounted into it.
-3. **Risk/impact:** the node is installed on the host as an unprivileged user with
-   rootless Podman and NVIDIA CDI; a compromise of the node is a compromise of
-   that user, not of a container boundary.
-4. **Mitigation:** systemd `--user` unit, no docker/podman socket mount, the node
-   only spawns the pinned image with `--network=none`, `--read-only`,
+   distroless (or `scratch`) container, with no runtime socket mounted.
+2. **Why:** `reverse-gpu` starts one rootless sandbox per job. It needs a container
+   runtime and a user namespace, and it is deployed as a Docker Compose service.
+3. **Risk/impact:** the node container holds the rootless Podman API socket of the
+   host user (`/run/user/<uid>/podman/podman.sock`). Anyone who controls the node
+   can start containers as that user, and so reach its files and devices. It is
+   not a container boundary.
+4. **Mitigation:** the socket is the only mount and is limited to the node's user
+   (uid 1000); the image runs `podman-remote` as uid 65532 with `cap_drop: ALL` and
+   `no-new-privileges`. The sandbox is started with `--network=none`, `--read-only`,
    `--cap-drop=ALL`, `no-new-privileges`, no host volume, memory/CPU/PID limits and
-   the granted `nvidia.com/gpu=<idx>` devices. The image entrypoint never sees the
-   user's token or identity.
-5. **Rejected alternatives:** mounting the Docker socket (host-equivalent
-   privilege); running the node in a container with `--privileged` (same problem);
-   a daemon-based runner such as Docker with its usual socket, which reintroduces
-   a host-privileged socket to reach the devices. The chosen runtime, rootless
-   Podman, is daemonless, which is exactly why it is the exception's mitigation.
-6. **Revisit:** if a socketless, daemonless CDI runner other than rootless
-   Podman matures, or if the node can be packaged as a purely unprivileged
-   container without a host runtime.
+   only the granted `nvidia.com/gpu=<idx>` devices. The sandbox entrypoint never
+   sees the user's token or identity.
+5. **Rejected alternatives:** mounting the rootful Docker socket (host-equivalent
+   privilege); `--privileged` (same problem); a host systemd unit (keeps the node
+   out of the Compose lifecycle the team uses).
+6. **Revisit:** if the node can start sandboxes through a socketless, daemonless
+   CDI runner, or if the GPU node stops needing a per-job container runtime.

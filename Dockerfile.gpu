@@ -17,7 +17,10 @@ RUN rm -rf crates
 COPY crates crates
 RUN touch crates/*/src/*.rs && cargo build --release --locked -p reverse-gpu
 
-FROM scratch
-COPY --from=builder /src/target/release/reverse-gpu /reverse-gpu
+FROM alpine:3.21
+RUN apk add --no-cache podman-remote ca-certificates \
+    && ln -s /usr/bin/podman-remote /usr/local/bin/podman
+COPY --from=builder /src/target/release/reverse-gpu /usr/local/bin/reverse-gpu
+ENV CONTAINER_HOST=unix:///run/podman/podman.sock HOME=/tmp
 USER 65532:65532
-ENTRYPOINT ["/reverse-gpu"]
+ENTRYPOINT ["/usr/local/bin/reverse-gpu"]
