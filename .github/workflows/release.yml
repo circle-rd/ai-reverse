@@ -45,9 +45,21 @@ jobs:
       matrix:
         include:
           - name: agent
+            image_name: ai-reverse-agent
+            context: .
             dockerfile: Dockerfile
           - name: relay
+            image_name: ai-reverse-relay
+            context: .
             dockerfile: Dockerfile.relay
+          - name: gpu
+            image_name: ai-reverse-gpu
+            context: .
+            dockerfile: Dockerfile.gpu
+          - name: gpu-sandbox
+            image_name: jupyverse-gpu
+            context: deploy/gpu-image
+            dockerfile: Dockerfile
 
     steps:
       - name: Checkout repository
@@ -70,7 +82,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.REGISTRY }}/${{ github.repository }}-${{ matrix.name }}
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ matrix.image_name }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
@@ -79,7 +91,7 @@ jobs:
       - name: Build and push Docker image
         uses: docker/build-push-action@v6
         with:
-          context: .
+          context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
           platforms: linux/amd64,linux/arm64
           push: true

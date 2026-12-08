@@ -8,7 +8,6 @@ on:
         required: true
         default: "develop"
         type: string
-
 env:
   REGISTRY: ghcr.io
 
@@ -24,12 +23,24 @@ jobs:
       matrix:
         include:
           - name: agent
+            image_name: ai-reverse-agent
+            context: .
             dockerfile: Dockerfile
           - name: relay
+            image_name: ai-reverse-relay
+            context: .
             dockerfile: Dockerfile.relay
+          - name: gpu
+            image_name: ai-reverse-gpu
+            context: .
+            dockerfile: Dockerfile.gpu
+          - name: gpu-sandbox
+            image_name: jupyverse-gpu
+            context: deploy/gpu-image
+            dockerfile: Dockerfile
     env:
-      IMAGE_NAME: ${{ github.repository }}-${{ matrix.name }}
-      PACKAGE_NAME: ${{ github.event.repository.name }}-${{ matrix.name }}
+      IMAGE_NAME: ${{ github.repository_owner }}/${{ matrix.image_name }}
+      PACKAGE_NAME: ${{ matrix.image_name }}
 
     steps:
       - name: Checkout repository
@@ -59,14 +70,24 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          id=$(gh api --paginate "/orgs/${{ github.repository_owner }}/packages/container/${{ env.PACKAGE_NAME }}/versions" \
-            --jq '.[] | select(.metadata.container.tags | index("nightly")) | .id' | head -n1)
+          endpoint="/orgs/${{ github.repository_owner }}/packages/container/${{ env.PACKAGE_NAME }}/versions"
+          set +e
+          versions=$(gh api --paginate "$endpoint" --jq '.[] | select(.metadata.container.tags | index("nightly")) | .id' 2>&1)
+          status=$?
+          set -e
+          if [ "$status" -ne 0 ]; then
+            case "$versions" in
+              *"(HTTP 404)"*) versions="" ;;
+              *) printf '%s\n' "$versions" >&2; exit "$status" ;;
+            esac
+          fi
+          id=$(printf '%s\n' "$versions" | head -n1)
           echo "id=$id" >> "$GITHUB_OUTPUT"
 
       - name: Build and push Docker image
         uses: docker/build-push-action@v6
         with:
-          context: .
+          context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
           platforms: linux/amd64,linux/arm64
           push: true

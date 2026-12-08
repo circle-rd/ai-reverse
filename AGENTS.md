@@ -65,7 +65,7 @@ baseline; when a material conflict remains, stop and ask before mutation.
 | `cargo test --workspace --all-targets --all-features --locked` | Unit and integration suite (CI gate) |
 | `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked` | Documentation gate |
 | `cargo audit` | Dependency advisories (CI gate) |
-| `docker build -t reverse-agent -f Dockerfile .` and `docker build -t reverse-relay -f Dockerfile.relay .` | Container builds (CI gate) |
+| `docker build -t reverse-agent -f Dockerfile .`, `docker build -t reverse-relay -f Dockerfile.relay .`, `docker build -t reverse-gpu -f Dockerfile.gpu .`, and `docker build -t jupyverse-gpu -f deploy/gpu-image/Dockerfile deploy/gpu-image` | Container builds (CI gate) |
 
 A change is mergeable only when formatting, Clippy, all tests, documentation,
 `cargo audit`, and the Docker build pass — the exact steps
@@ -245,7 +245,7 @@ The blocking gates are the steps `.github/workflows/ci.yml` runs:
 3. **Tests** — `cargo test --workspace --all-targets --all-features --locked`.
 4. **Documentation** — `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked`.
 5. **Advisories** — `cargo audit`.
-6. **Container** — `docker build -t reverse-agent .` and `docker build -t reverse-relay -f Dockerfile.relay .`.
+6. **Container** — `docker build -t reverse-agent -f Dockerfile .`, `docker build -t reverse-relay -f Dockerfile.relay .`, `docker build -t reverse-gpu -f Dockerfile.gpu .`, and `docker build -t jupyverse-gpu -f deploy/gpu-image/Dockerfile deploy/gpu-image`.
 
 `[lints.clippy] all = "deny"` and `[lints.rust] unsafe_code = "forbid"` in
 `Cargo.toml` must not be weakened. Warnings are errors. Do not add
@@ -328,6 +328,9 @@ crates/
 `reverse-gpu` reuses `reverse-agent`'s device flow and tunnel through
 `reverse_agent::node::NodeConfig` and `reverse_agent::tunnel::run_with`; it does
 not copy the connection loop. Its own modules are listed in the table above.
+Its static-binary image is published by the GitHub workflows; installation
+extracts the digest-pinned binary and runs it as a host systemd user service. The
+node itself never runs in a container and no runtime socket is mounted.
 
 ### File size limits
 
@@ -450,12 +453,14 @@ private helpers.
   (including the `u-` account namespace) live in `crates/reverse-core/src/ids.rs`.
   Update them, their tests and the README in the same change.
 - User-visible behavior changes need tests and documentation in the same change.
-- Release tags are `v*`; the agent and relay images publish `nightly` from
-  manual dispatch and semver plus `latest` from tags, for `linux/amd64` and
-  `linux/arm64`. Each release also carries the standalone `deploy.sh` and its
-  `deploy.sh.sha256`; the script discovers local engines, renders the compose file,
-  can install a `systemd --user` unit (`raiversed-agent.service`) and prints the
-  device-flow URL.
+- Release tags are `v*`; the agent, relay, GPU node and GPU sandbox images publish
+  `nightly` from manual dispatch and semver plus `latest` from tags, for
+  `linux/amd64` and `linux/arm64`. The GPU node image contains the static binary
+  only; it is extracted for host systemd deployment and never runs with a runtime
+  socket.
+  Each release also carries the standalone `deploy.sh` and its `deploy.sh.sha256`;
+  the script discovers local engines, renders the compose file, can install a
+  `systemd --user` unit (`raiversed-agent.service`) and prints the device-flow URL.
 - Keep `AGENTS.md` truthful. If a rule is intentionally violated, document the
   exception in the same change.
 

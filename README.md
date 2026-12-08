@@ -557,29 +557,45 @@ relay with the same device flow, but asks for the `gpu:serve` scope and serves
 with rootless Podman and NVIDIA CDI; the Docker/Podman socket is never mounted
 into it (exception E4 in [AGENTS.md](AGENTS.md)).
 
-Build the sandbox image and publish it by digest, then install the node:
+Builds and publishes of `ai-reverse-agent`, `ai-reverse-relay`, `ai-reverse-gpu`
+and `jupyverse-gpu` are handled by the nightly and release workflows. The GPU
+node image carries only the static `reverse-gpu` binary; the node itself runs on
+the host as a user service, so no Docker or Podman socket is mounted into a
+container. Podman extracts the binary from the digest-pinned image during
+installation, then runs the node with rootless Podman to start isolated job
+containers.
+
+Pull the nightly images to get their immutable digests, then configure the team
+slug and install the node:
 
 ```sh
-docker build -t ghcr.io/circle-rd/jupyverse-gpu:<version> deploy/gpu-image
-docker push ghcr.io/circle-rd/jupyverse-gpu:<version>
-docker inspect --format '{{index .RepoDigests 0}}' ghcr.io/circle-rd/jupyverse-gpu:<version>
+podman pull ghcr.io/circle-rd/ai-reverse-gpu:nightly
+podman inspect --format '{{index .RepoDigests 0}}' ghcr.io/circle-rd/ai-reverse-gpu:nightly
+podman pull ghcr.io/circle-rd/jupyverse-gpu:nightly
+podman inspect --format '{{index .RepoDigests 0}}' ghcr.io/circle-rd/jupyverse-gpu:nightly
 
-cargo build --release -p reverse-gpu
-deploy/gpu/install.sh \
-  --team team-a \
-  --image "ghcr.io/circle-rd/jupyverse-gpu@sha256:<digest>" \
+export GPU_TEAM=team-a
+export GPU_NODE_IMAGE=ghcr.io/circle-rd/ai-reverse-gpu@sha256:<node-image-digest>
+export GPU_IMAGE=ghcr.io/circle-rd/jupyverse-gpu@sha256:<sandbox-image-digest>
+deploy/gpu/install.sh \\
+  --team "$GPU_TEAM" \\
+  --node-image "$GPU_NODE_IMAGE" \\
+  --image "$GPU_IMAGE" \\
   --indexes 0
 journalctl --user -u reverse-gpu -f
 ```
 
-On first start the node prints a verification URL and code to stderr; the owner
-approves it. The refresh token is stored with mode 0600 and an `invalid_grant`
-forgets it and re-enrols. Each job runs the pinned image with `--network=none`,
-`--read-only`, `--cap-drop=ALL`, `no-new-privileges`, no host volume, memory/CPU/
-PID/tmpfs limits and only the granted `nvidia.com/gpu=<idx>` devices. The image
-entrypoint starts a local ipykernel and emits the NDJSON events; it never sees
-the caller's token, identity or IP. Results cross a safe codec (JSON, base64
-bytes, `.npy` arrays with `allow_pickle=False`); pickle is never used.
+The `GPU_NODE_IMAGE` is the release artifact for the node binary; `GPU_IMAGE` is
+the CUDA sandbox launched for each job. The node image is pulled and the binary
+is copied out before the systemd user service starts. On first start the node
+prints a verification URL and code to stderr; the owner approves it. The refresh
+token is stored with mode 0600 and an `invalid_grant` forgets it and re-enrols.
+Each job runs the pinned sandbox image with `--network=none`, `--read-only`,
+`--cap-drop=ALL`, `no-new-privileges`, no host volume, memory/CPU/PID/tmpfs limits
+and only the granted `nvidia.com/gpu=<idx>` devices. The sandbox image entrypoint
+starts a local ipykernel and emits the NDJSON events; it never sees the caller's
+token, identity or IP. Results cross a safe codec (JSON, base64 bytes, `.npy`
+arrays with `allow_pickle=False`); pickle is never used.
 
 `GPU_RUNTIME=fake` accepts jobs without starting a container, which is useful
 for a dry run.
@@ -613,6 +629,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 cargo audit
 docker build -t reverse-agent -f Dockerfile .
 docker build -t reverse-relay -f Dockerfile.relay .
+docker build -t reverse-gpu -f Dockerfile.gpu .
+docker build -t jupyverse-gpu -f deploy/gpu-image/Dockerfile deploy/gpu-image
 ```
 
 `Cargo.lock` is committed and every build uses `--locked`. The toolchain is
