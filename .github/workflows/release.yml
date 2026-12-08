@@ -59,7 +59,7 @@ jobs:
           - name: gpu-sandbox
             image_name: jupyverse-gpu
             context: deploy/gpu-image
-            dockerfile: Dockerfile
+            dockerfile: deploy/gpu-image/Dockerfile
 
     steps:
       - name: Checkout repository

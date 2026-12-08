@@ -37,7 +37,7 @@ jobs:
           - name: gpu-sandbox
             image_name: jupyverse-gpu
             context: deploy/gpu-image
-            dockerfile: Dockerfile
+            dockerfile: deploy/gpu-image/Dockerfile
     env:
       IMAGE_NAME: ${{ github.repository_owner }}/${{ matrix.image_name }}
       PACKAGE_NAME: ${{ matrix.image_name }}
