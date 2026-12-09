@@ -5,6 +5,7 @@ FROM nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04@sha256:8aef630a54bc5c5146ae5ce
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    MPLBACKEND=agg \
     TMPDIR=/work \
     HOME=/work
 
@@ -17,7 +18,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # applies to amd64 only; other architectures keep the live ports archive with a
 # warning instead of failing.
 RUN set -eu; \
-    snapshot=20251201T000000Z; \
+    snapshot=20261101T000000Z; \
     arch="$(dpkg --print-architecture)"; \
     if [ "$arch" = "amd64" ]; then \
         target="https://snapshot.ubuntu.com/ubuntu/${snapshot}"; \
@@ -35,12 +36,15 @@ RUN set -eu; \
     else \
         echo "warning: no anonymous dated snapshot for $arch; using the live ports archive for this build" >&2; \
     fi; \
-    apt-get update \
-    && apt-get install --no-install-recommends --yes python3 python3-pip \
+    apt-get -o Acquire::Retries=10 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update \
+    && apt-get -o Acquire::Retries=10 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install --no-install-recommends --yes python3 python3-pip \
     && rm -rf /var/lib/apt/lists/*
 
+# One resolved, hash-locked set: no package is installed outside requirements.txt.
+# Wheels only: no source build, so no compiler is needed in the image.
 COPY requirements.txt /opt/runner/requirements.txt
-RUN pip3 install --no-cache-dir --no-compile --require-hashes --break-system-packages \
+RUN pip3 install --no-cache-dir --no-compile --require-hashes --only-binary=:all: --break-system-packages \
+        --extra-index-url https://download.pytorch.org/whl/cu126 \
         -r /opt/runner/requirements.txt
 
 COPY runner.py /opt/runner/runner.py

@@ -1,0 +1,32 @@
+# syntax=docker/dockerfile:1
+
+FROM rust:1.89-alpine3.21@sha256:8f717b9506b922815d461317b6ac40d2cddc0f77867809509a5f1d32b8372ea4 AS builder
+RUN apk add --no-cache musl-dev
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates/reverse-core/Cargo.toml crates/reverse-core/Cargo.toml
+COPY crates/reverse-agent/Cargo.toml crates/reverse-agent/Cargo.toml
+COPY crates/reverse-relay/Cargo.toml crates/reverse-relay/Cargo.toml
+COPY crates/reverse-gpu/Cargo.toml crates/reverse-gpu/Cargo.toml
+RUN mkdir -p crates/reverse-core/src crates/reverse-agent/src crates/reverse-relay/src crates/reverse-gpu/src \
+    && touch crates/reverse-core/src/lib.rs crates/reverse-agent/src/lib.rs crates/reverse-relay/src/lib.rs crates/reverse-gpu/src/lib.rs \
+    && echo 'fn main() {}' > crates/reverse-agent/src/main.rs \
+    && echo 'fn main() {}' > crates/reverse-gpu/src/main.rs \
+    && cargo build --release --locked -p reverse-gpu
+RUN rm -rf crates
+COPY crates crates
+RUN touch crates/*/src/*.rs && cargo build --release --locked -p reverse-gpu
+
+FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab AS podman
+RUN apk add --no-cache podman-remote=5.3.2-r5
+
+FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+ENV CONTAINER_HOST=unix:///run/podman/podman.sock \
+    HOME=/tmp
+COPY --from=podman /usr/bin/podman-remote /usr/local/bin/podman-remote
+COPY --from=podman /lib/ld-musl-*.so.1 /lib/
+COPY --from=podman /lib/libc.musl-*.so.1 /lib/
+RUN ln -s /usr/local/bin/podman-remote /usr/local/bin/podman
+COPY --from=builder /src/target/release/reverse-gpu /usr/local/bin/reverse-gpu
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/reverse-gpu"]

@@ -62,15 +62,23 @@ jobs:
       matrix:
         include:
           - name: agent
+            context: .
             dockerfile: Dockerfile
           - name: relay
+            context: .
             dockerfile: Dockerfile.relay
+          - name: gpu
+            context: .
+            dockerfile: Dockerfile.gpu
+          - name: gpu-sandbox
+            context: deploy/gpu-image
+            dockerfile: deploy/gpu-image/Dockerfile
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
       - uses: docker/build-push-action@v6
         with:
-          context: .
+          context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
           push: false
           cache-from: type=gha,scope=${{ matrix.name }}

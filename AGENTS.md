@@ -65,7 +65,7 @@ baseline; when a material conflict remains, stop and ask before mutation.
 | `cargo test --workspace --all-targets --all-features --locked` | Unit and integration suite (CI gate) |
 | `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked` | Documentation gate |
 | `cargo audit` | Dependency advisories (CI gate) |
-| `docker build -t reverse-agent -f Dockerfile .` and `docker build -t reverse-relay -f Dockerfile.relay .` | Container builds (CI gate) |
+| `docker build -t reverse-agent -f Dockerfile .`, `docker build -t reverse-relay -f Dockerfile.relay .`, `docker build -t reverse-gpu -f Dockerfile.gpu .`, and `docker build -t jupyverse-gpu -f deploy/gpu-image/Dockerfile deploy/gpu-image` | Container builds (CI gate) |
 
 A change is mergeable only when formatting, Clippy, all tests, documentation,
 `cargo audit`, and the Docker build pass — the exact steps
@@ -245,7 +245,7 @@ The blocking gates are the steps `.github/workflows/ci.yml` runs:
 3. **Tests** — `cargo test --workspace --all-targets --all-features --locked`.
 4. **Documentation** — `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked`.
 5. **Advisories** — `cargo audit`.
-6. **Container** — `docker build -t reverse-agent .` and `docker build -t reverse-relay -f Dockerfile.relay .`.
+6. **Container** — `docker build -t reverse-agent -f Dockerfile .`, `docker build -t reverse-relay -f Dockerfile.relay .`, `docker build -t reverse-gpu -f Dockerfile.gpu .`, and `docker build -t jupyverse-gpu -f deploy/gpu-image/Dockerfile deploy/gpu-image`.
 
 `[lints.clippy] all = "deny"` and `[lints.rust] unsafe_code = "forbid"` in
 `Cargo.toml` must not be weakened. Warnings are errors. Do not add
@@ -328,6 +328,9 @@ crates/
 `reverse-gpu` reuses `reverse-agent`'s device flow and tunnel through
 `reverse_agent::node::NodeConfig` and `reverse_agent::tunnel::run_with`; it does
 not copy the connection loop. Its own modules are listed in the table above.
+Its image is published by the GitHub workflows and deployed with Docker Compose
+(`deploy/gpu/compose.yml`). The node container mounts only the rootless Podman
+socket of its host user (exception E4).
 
 ### File size limits
 
@@ -450,12 +453,16 @@ private helpers.
   (including the `u-` account namespace) live in `crates/reverse-core/src/ids.rs`.
   Update them, their tests and the README in the same change.
 - User-visible behavior changes need tests and documentation in the same change.
-- Release tags are `v*`; the agent and relay images publish `nightly` from
-  manual dispatch and semver plus `latest` from tags, for `linux/amd64` and
-  `linux/arm64`. Each release also carries the standalone `deploy.sh` and its
-  `deploy.sh.sha256`; the script discovers local engines, renders the compose file,
-  can install a `systemd --user` unit (`raiversed-agent.service`) and prints the
-  device-flow URL.
+- Release tags are `v*`; the agent, relay, GPU node and GPU sandbox images publish
+  `nightly` from manual dispatch and semver plus `latest` from tags, for
+  `linux/amd64` and `linux/arm64`. The GPU node image contains the static binary
+  and the `podman-remote` client; it drives the host's rootless Podman socket
+  (exception E4). Each release also carries `deploy-gpu.sh` and
+  `deploy-gpu.sh.sha256`, the one-line GPU node installer (system dependencies,
+  CDI v0.5 spec for Podman < 5.1, user Podman socket, compose stack, enrolment).
+  Each release also carries the standalone `deploy.sh` and its `deploy.sh.sha256`;
+  the script discovers local engines, renders the compose file, can install a
+  `systemd --user` unit (`raiversed-agent.service`) and prints the device-flow URL.
 - Keep `AGENTS.md` truthful. If a rule is intentionally violated, document the
   exception in the same change.
 
@@ -534,25 +541,35 @@ Undocumented exceptions are defects.
 6. **Revisit:** if the engines expose GPU figures themselves, or if nvtop can be built
    without its system libraries.
 
-### E4 — The GPU node runs on the host, not as a container
+### E4 — The GPU node drives the host's rootless Podman through its socket
 
 1. **Rule relaxed:** every service runs as a `cap_drop: ALL`, read-only,
-   distroless (or `scratch`) container.
-2. **Why:** `reverse-gpu` must start one rootless container per job, so it needs a
-   container runtime and a user namespace. Sockets are never mounted into it.
-3. **Risk/impact:** the node is installed on the host as an unprivileged user with
-   rootless Podman and NVIDIA CDI; a compromise of the node is a compromise of
-   that user, not of a container boundary.
-4. **Mitigation:** systemd `--user` unit, no docker/podman socket mount, the node
-   only spawns the pinned image with `--network=none`, `--read-only`,
-   `--cap-drop=ALL`, `no-new-privileges`, no host volume, memory/CPU/PID limits and
-   the granted `nvidia.com/gpu=<idx>` devices. The image entrypoint never sees the
-   user's token or identity.
-5. **Rejected alternatives:** mounting the Docker socket (host-equivalent
-   privilege); running the node in a container with `--privileged` (same problem);
-   a daemon-based runner such as Docker with its usual socket, which reintroduces
-   a host-privileged socket to reach the devices. The chosen runtime, rootless
-   Podman, is daemonless, which is exactly why it is the exception's mitigation.
-6. **Revisit:** if a socketless, daemonless CDI runner other than rootless
-   Podman matures, or if the node can be packaged as a purely unprivileged
-   container without a host runtime.
+   distroless (or `scratch`) container, as its baked-in non-root UID, with no
+   runtime socket mounted. The GPU node instead runs on an Ubuntu base, as the
+   host node user's UID/GID, with the rootless Podman socket mounted.
+2. **Why:** `reverse-gpu` starts one rootless sandbox per job. It needs a container
+   runtime and a user namespace, and it is deployed as a Docker Compose service.
+   The Ubuntu glibc base is required because the NVIDIA CDI spec injects the
+   host's glibc `nvidia-smi` into the container to read the device indexes; a
+   distroless or musl base cannot run that binary.
+3. **Risk/impact:** the node container holds the rootless Podman API socket of the
+   host user (`/run/user/<uid>/podman/podman.sock`). Anyone who controls the node
+   can start containers as that user, and so reach its files and devices. It is
+   not a container boundary. The Ubuntu base also ships a shell and a package
+   manager, so the image is larger and carries more local tooling than a
+   distroless image.
+4. **Mitigation:** the node image bakes `USER 65532`, and Compose overrides it with
+   the host node user's UID/GID (1000 in the reference stack; `deploy-gpu.sh`
+   writes the account it discovered) so the mounted socket is reachable. The
+   Ubuntu base is digest-pinned, the root filesystem is read-only at runtime, and
+   the node has no capabilities, a bounded tmpfs, CPU, memory and PID limits, and
+   only the rootless Podman socket, its owner-only state directory and the
+   requested CDI GPU device mounted. It spawns only the pinned sandbox image with
+   `--network=none`, `--read-only`, `--cap-drop=ALL`, `no-new-privileges`, no host
+   volume, memory/CPU/PID limits and only the granted `nvidia.com/gpu=<idx>`
+   devices. The sandbox entrypoint never sees the user's token or identity.
+5. **Rejected alternatives:** mounting the rootful Docker socket (host-equivalent
+   privilege); `--privileged` (same problem); a host systemd unit (keeps the node
+   out of the Compose lifecycle the team uses).
+6. **Revisit:** if the node can start sandboxes through a socketless, daemonless
+   CDI runner, or if the GPU node stops needing a per-job container runtime.
