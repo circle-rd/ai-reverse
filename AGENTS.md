@@ -457,7 +457,9 @@ private helpers.
   `nightly` from manual dispatch and semver plus `latest` from tags, for
   `linux/amd64` and `linux/arm64`. The GPU node image contains the static binary
   and the `podman-remote` client; it drives the host's rootless Podman socket
-  (exception E4).
+  (exception E4). Each release also carries `deploy-gpu.sh` and
+  `deploy-gpu.sh.sha256`, the one-line GPU node installer (system dependencies,
+  CDI v0.5 spec for Podman < 5.1, user Podman socket, compose stack, enrolment).
   Each release also carries the standalone `deploy.sh` and its `deploy.sh.sha256`;
   the script discovers local engines, renders the compose file, can install a
   `systemd --user` unit (`raiversed-agent.service`) and prints the device-flow URL.

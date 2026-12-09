@@ -559,26 +559,23 @@ client; it starts each job in a sandbox through the rootless Podman socket of th
 host user, which is mounted into the node (exception E4 in [AGENTS.md](AGENTS.md)).
 
 The reference deployment is [deploy/gpu/compose.yml](deploy/gpu/compose.yml) with
-[deploy/gpu/reverse-gpu.env.example](deploy/gpu/reverse-gpu.env.example). Requirements on
-the host: rootless Podman with its user socket enabled (`systemctl --user enable
---now podman.socket`), NVIDIA CDI devices in `/etc/cdi`, and lingering enabled for
-the user (`loginctl enable-linger <user>`). For Podman before 5.1, NVIDIA CDI v0.7
-specs are not supported. Configure the toolkit and regenerate its spec with the
-compatibility flag before starting the node:
+[deploy/gpu/reverse-gpu.env.example](deploy/gpu/reverse-gpu.env.example). `deploy-gpu.sh` is attached to each release. It installs the system dependencies
+(Docker CE, rootless Podman, the NVIDIA Container Toolkit), regenerates a
+Podman-compatible CDI spec, enables the user Podman socket and linger, writes the
+compose stack and starts the node:
 
 ```sh
-sudo nvidia-ctk config --in-place --set features.no-additional-gids-for-device-nodes
-sudo nvidia-ctk cdi generate --feature-flag=no-additional-gids-for-device-nodes --output=/etc/cdi/nvidia.yaml
+curl -fsSL https://github.com/circle-rd/ai-reverse/releases/latest/download/deploy-gpu.sh -o deploy-gpu.sh
+chmod +x deploy-gpu.sh
+./deploy-gpu.sh --team team-a
 ```
 
-Pin both images by digest, then start the node:
+It needs Debian or Ubuntu, an NVIDIA driver already installed (`nvidia-smi` must
+work) and sudo rights. Podman older than 5.1 cannot read CDI v0.7 specs, so the
+script regenerates `/etc/cdi/nvidia.yaml` with the v0.5 compatibility flag. Pinning
+images by digest remains available through `--image` and `--sandbox-image`; the
+defaults are the `nightly` tags. See `--help` for the other flags.
 
-```sh
-cd ~/reverse-gpu
-cp reverse-gpu.env.example .env && chmod 600 .env   # then set the values
-docker compose pull && docker compose up -d
-docker compose logs -f reverse-gpu
-```
 
 `GPU_NODE_IMAGE` is the node image; `GPU_IMAGE` is the CUDA sandbox started for each
 job. On first start the node prints a verification URL and code in the logs; the

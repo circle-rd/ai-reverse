@@ -9,8 +9,8 @@ env:
   REGISTRY: ghcr.io
 
 jobs:
-  deploy-script:
-    name: Publish deploy.sh
+  deploy-scripts:
+    name: Publish deploy scripts
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -19,18 +19,21 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Check the script syntax
-        run: bash -n deploy.sh
+        run: |
+          bash -n deploy.sh
+          bash -n deploy-gpu.sh
 
-      - name: Attach deploy.sh to the release
+      - name: Attach deploy scripts to the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           tag="$GITHUB_REF_NAME"
           sha256sum deploy.sh > deploy.sh.sha256
+          sha256sum deploy-gpu.sh > deploy-gpu.sh.sha256
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" deploy.sh deploy.sh.sha256 --clobber
+            gh release upload "$tag" deploy.sh deploy.sh.sha256 deploy-gpu.sh deploy-gpu.sh.sha256 --clobber
           else
-            gh release create "$tag" deploy.sh deploy.sh.sha256 \
+            gh release create "$tag" deploy.sh deploy.sh.sha256 deploy-gpu.sh deploy-gpu.sh.sha256 \
               --title "$tag" --notes "RAIVERSED reverse-agent $tag"
           fi
 
