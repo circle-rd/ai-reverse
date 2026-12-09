@@ -6,20 +6,24 @@ services:
     restart: unless-stopped
     user: "1000:1000"
     env_file: .env
+    environment:
+      CONTAINER_HOST: unix:///run/podman/podman.sock
+      HOME: /tmp
     volumes:
       - ${PODMAN_SOCKET:-/run/user/1000/podman/podman.sock}:/run/podman/podman.sock
-      - ./state:/state
+      - ./gpu-state:/state
+    devices:
+      - nvidia.com/gpu=gpu0
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=64m
+    pids_limit: 256
+    mem_limit: 1g
+    cpus: 2
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: cdi
-              device_ids:
-                - nvidia.com/gpu=gpu0
     logging:
       driver: json-file
       options:

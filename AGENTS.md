@@ -549,12 +549,14 @@ Undocumented exceptions are defects.
    host user (`/run/user/<uid>/podman/podman.sock`). Anyone who controls the node
    can start containers as that user, and so reach its files and devices. It is
    not a container boundary.
-4. **Mitigation:** the socket is the only mount and is limited to the node's user
-   (uid 1000); the image runs `podman-remote` as uid 65532 with `cap_drop: ALL` and
-   `no-new-privileges`. The sandbox is started with `--network=none`, `--read-only`,
-   `--cap-drop=ALL`, `no-new-privileges`, no host volume, memory/CPU/PID limits and
-   only the granted `nvidia.com/gpu=<idx>` devices. The sandbox entrypoint never
-   sees the user's token or identity.
+4. **Mitigation:** Compose runs the node as uid/gid 1000 only to access the
+   rootless socket. The node has no capabilities, a read-only root, bounded tmpfs,
+   CPU, memory and PIDs, and only the rootless Podman socket, its owner-only state
+   directory and the requested CDI GPU device mounted. It spawns only the pinned
+   sandbox image with `--network=none`, `--read-only`, `--cap-drop=ALL`,
+   `no-new-privileges`, no host volume, memory/CPU/PID limits and only the granted
+   `nvidia.com/gpu=<idx>` devices. The sandbox entrypoint never sees the user's
+   token or identity.
 5. **Rejected alternatives:** mounting the rootful Docker socket (host-equivalent
    privilege); `--privileged` (same problem); a host systemd unit (keeps the node
    out of the Compose lifecycle the team uses).

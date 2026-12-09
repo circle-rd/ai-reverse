@@ -575,7 +575,7 @@ docker compose logs -f reverse-gpu
 
 `GPU_NODE_IMAGE` is the node image; `GPU_IMAGE` is the CUDA sandbox started for each
 job. On first start the node prints a verification URL and code in the logs; the
-owner approves it. The refresh token is stored in `./state` with mode 0600, and an
+owner approves it. The refresh token is stored in `./gpu-state` with mode 0600, and an
 `invalid_grant` forgets it and re-enrols. Each job runs the pinned sandbox image with
 `--network=none`, `--read-only`, `--cap-drop=ALL`, `no-new-privileges`, no host
 volume, memory/CPU/PID/tmpfs limits and only the granted `nvidia.com/gpu=<idx>`
