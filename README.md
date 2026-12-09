@@ -587,6 +587,13 @@ devices. The sandbox entrypoint starts a local ipykernel and emits the NDJSON ev
 it never sees the caller's token, identity or IP. Results cross a safe codec (JSON,
 base64 bytes, `.npy` arrays with `allow_pickle=False`); pickle is never used.
 
+The sandbox image (`deploy/gpu-image`) ships PyTorch (CUDA 12.6 wheels), CuPy, NumPy,
+SciPy, pandas, scikit-learn, xarray, h5py, netCDF4, rasterio, pyproj, Shapely, GeoPandas
+and Matplotlib (headless `agg` backend). Its package set is hash-locked in
+`requirements.txt`; there is no network at run time, so pass data as job arguments.
+A figure is returned by saving it as PNG bytes (`savefig(buf, format="png")`, then return
+`buf.getvalue()`), within the frame limit of about 768 KiB.
+
 `GPU_RUNTIME=fake` accepts jobs without starting a container, which is useful
 for a dry run.
 

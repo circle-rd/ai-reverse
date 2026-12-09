@@ -5,6 +5,7 @@ FROM nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04@sha256:8aef630a54bc5c5146ae5ce
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    MPLBACKEND=agg \
     TMPDIR=/work \
     HOME=/work
 
@@ -39,8 +40,11 @@ RUN set -eu; \
     && apt-get install --no-install-recommends --yes python3 python3-pip \
     && rm -rf /var/lib/apt/lists/*
 
+# One resolved, hash-locked set: no package is installed outside requirements.txt.
+# Wheels only: no source build, so no compiler is needed in the image.
 COPY requirements.txt /opt/runner/requirements.txt
-RUN pip3 install --no-cache-dir --no-compile --require-hashes --break-system-packages \
+RUN pip3 install --no-cache-dir --no-compile --require-hashes --only-binary=:all: --break-system-packages \
+        --extra-index-url https://download.pytorch.org/whl/cu126 \
         -r /opt/runner/requirements.txt
 
 COPY runner.py /opt/runner/runner.py
