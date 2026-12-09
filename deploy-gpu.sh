@@ -69,7 +69,7 @@ Usage: $SCRIPT_NAME --team SLUG [options]
   --client-id ID         OAuth device-flow client id (default: $DEFAULT_CLIENT_ID)
   --install-dir DIR      install directory (default: ~/.reverse-gpu)
   --skip-packages        do not install or upgrade Debian packages
-  --skip-pull            use local images without pulling them
+  --skip-pull            reuse local registry-pulled images; a tag must still carry its digest
   --user USER            run as this user (only when invoked as root)
   --dry-run              show what would be done, change nothing
   -h, --help             this help
@@ -230,8 +230,11 @@ pin_image() {
         log "pulling $image"
         ${SUDO[@]} docker pull --quiet "$image" >/dev/null || die "cannot pull $image"
     fi
-    ref=$(${SUDO[@]} docker image inspect "$image" --format '{{index .RepoDigests 0}}' 2>/dev/null) \
-        || die "image $image is not available locally; rerun without --skip-pull"
+    if ! ${SUDO[@]} docker image inspect "$image" >/dev/null 2>&1; then
+        die "image $image is not available locally; rerun without --skip-pull or pass a digest-pinned image"
+    fi
+    ref=$(${SUDO[@]} docker image inspect "$image" --format '{{range .RepoDigests}}{{println .}}{{end}}' 2>/dev/null | sed -n '1p')
+    [ -n "$ref" ] || die "image $image has no registry digest (locally built or loaded tags cannot be pinned); pass --image/--sandbox-image with @sha256:<digest> or omit --skip-pull"
     case "$ref" in
         *'@sha256:'*) printf '%s' "$repo@${ref#*@}" ;;
         *) die "cannot resolve a digest for $image" ;;

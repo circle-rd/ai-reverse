@@ -576,7 +576,9 @@ script regenerates `/etc/cdi/nvidia.yaml` with
 `--feature-flag=no-additional-gids-for-device-nodes`, which omits `additionalGids`.
 Pinning images by digest remains available through `--image` and `--sandbox-image`;
 the defaults are the `nightly` tags, which the installer resolves to their digests
-before writing the stack. See `--help` for the other flags.
+before writing the stack. `--skip-pull` only reuses images that were pulled from a
+registry, because a locally built tag has no registry digest to pin; pass such an
+image by digest instead. See `--help` for the other flags.
 
 
 `GPU_NODE_IMAGE` is the node image; `GPU_IMAGE` is the CUDA sandbox started for each
