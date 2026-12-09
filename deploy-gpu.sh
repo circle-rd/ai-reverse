@@ -143,12 +143,19 @@ fi
 
 if [ "$(id -u)" -eq 0 ]; then
     SUDO=()
-    runuser -u "$TARGET_USER" -- id >/dev/null 2>&1 || die "cannot run commands as $TARGET_USER"
 else
     command -v sudo >/dev/null 2>&1 || die "sudo is required"
     sudo -v || die "sudo access is required to install packages and configure the GPU"
     SUDO=(sudo -n)
 fi
+as_user() {
+    # Run a command as the target user (current user, or root switching down).
+    if [ "$(id -u)" -eq "$TARGET_UID" ]; then
+        env "HOME=$TARGET_HOME" "XDG_RUNTIME_DIR=/run/user/$TARGET_UID" "$@"
+    else
+        runuser -u "$TARGET_USER" -- env "HOME=$TARGET_HOME" "XDG_RUNTIME_DIR=/run/user/$TARGET_UID" "$@"
+    fi
+}
 
 have() { command -v "$1" >/dev/null 2>&1; }
 STEP() { printf '\n==> %s\n' "$*"; }
@@ -207,18 +214,20 @@ version_ge "$compose_version" "$MIN_COMPOSE" || die "Docker Compose $MIN_COMPOSE
 STEP "Generating the NVIDIA CDI specification"
 ${SUDO[@]} mkdir -p /etc/cdi
 [ ! -f /etc/cdi/nvidia.yaml ] || ${SUDO[@]} cp -a /etc/cdi/nvidia.yaml "/etc/cdi/nvidia.yaml.bak.$(date +%Y%m%d%H%M%S)"
-if ${SUDO[@]} nvidia-ctk cdi generate --help 2>&1 | grep -q no-additional-gids-for-device-nodes; then
-    ${SUDO[@]} nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml \
-        --device-name-strategy=index,type-index --feature-flag=no-additional-gids-for-device-nodes
-else
-    log "this nvidia-ctk does not support --feature-flag; generating the default spec"
-    ${SUDO[@]} nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml --device-name-strategy=index,type-index
+if ! ${SUDO[@]} nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml \
+    --device-name-strategy=index,type-index --feature-flag=no-additional-gids-for-device-nodes; then
+    die "nvidia-ctk could not generate a Podman-compatible CDI spec; check the toolkit installation"
 fi
+if ${SUDO[@]} grep -q 'additionalGids' /etc/cdi/nvidia.yaml; then
+    die "the generated CDI spec still carries additionalGids (unsupported by Podman < 5.1); regenerate with: nvidia-ctk cdi generate --feature-flag=no-additional-gids-for-device-nodes"
+fi
+grep -qm1 'cdiVersion' /etc/cdi/nvidia.yaml || die "the generated CDI spec is missing cdiVersion"
+log "CDI spec written to /etc/cdi/nvidia.yaml (devices: $(grep -oE 'name: [^ ]+' /etc/cdi/nvidia.yaml | awk '{print $2}' | paste -sd, -))"
 
 STEP "Enabling the rootless Podman socket for $TARGET_USER"
 ${SUDO[@]} loginctl enable-linger "$TARGET_USER" || log
-runuser -u "$TARGET_USER" -- env "XDG_RUNTIME_DIR=/run/user/$TARGET_UID" systemctl --user daemon-reload || die "systemd user manager unavailable for $TARGET_USER"
-runuser -u "$TARGET_USER" -- env "XDG_RUNTIME_DIR=/run/user/$TARGET_UID" systemctl --user enable --now podman.socket
+as_user systemctl --user daemon-reload || die "systemd user manager unavailable for $TARGET_USER"
+as_user systemctl --user enable --now podman.socket || die "could not enable podman.socket for $TARGET_USER" 
 SOCKET="/run/user/$TARGET_UID/podman/podman.sock"
 for _ in 1 2 3 4 5; do
     [ -S "$SOCKET" ] && break
