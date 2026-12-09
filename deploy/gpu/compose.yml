@@ -4,7 +4,8 @@ services:
   reverse-gpu:
     image: ${GPU_NODE_IMAGE:?set GPU_NODE_IMAGE in .env to a digest-pinned ai-reverse-gpu image}
     restart: unless-stopped
-    user: "1000:1000"
+    stop_grace_period: 40s
+    user: "${GPU_UID:-1000}:${GPU_GID:-1000}"
     env_file: .env
     environment:
       CONTAINER_HOST: unix:///run/podman/podman.sock

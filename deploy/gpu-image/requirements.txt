@@ -1,5 +1,10 @@
-# Generated with `uv lock` then `uv export --frozen --no-emit-project --format requirements-txt`
-# from the sandbox package set (kernel runner, torch, cupy, numerical and geospatial libraries).
+# Hash-locked sandbox package set. The input set is the Python 3.12 direct
+# requirements of this image: ipykernel, jupyter-client, numpy, torch (cu126),
+# cupy-cuda12x, scipy, pandas, scikit-learn, xarray, h5py, netcdf4, rasterio,
+# pyproj, shapely, geopandas and matplotlib (headless). Resolve that set with
+# `uv lock` in a project declaring these direct requirements, then export it with
+# `uv export --frozen --no-emit-project --format requirements-txt`; keep the
+# direct list in sync with the image surface so the lock stays reviewable.
 # torch comes from the PyTorch cu126 index: install with --extra-index-url for that index.
 # Hashes cover the wheels for x86_64 and aarch64. Install with --require-hashes.
 affine==3.0.1 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \

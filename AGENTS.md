@@ -544,21 +544,30 @@ Undocumented exceptions are defects.
 ### E4 — The GPU node drives the host's rootless Podman through its socket
 
 1. **Rule relaxed:** every service runs as a `cap_drop: ALL`, read-only,
-   distroless (or `scratch`) container, with no runtime socket mounted.
+   distroless (or `scratch`) container, as its baked-in non-root UID, with no
+   runtime socket mounted. The GPU node instead runs on an Ubuntu base, as the
+   host node user's UID/GID, with the rootless Podman socket mounted.
 2. **Why:** `reverse-gpu` starts one rootless sandbox per job. It needs a container
    runtime and a user namespace, and it is deployed as a Docker Compose service.
+   The Ubuntu glibc base is required because the NVIDIA CDI spec injects the
+   host's glibc `nvidia-smi` into the container to read the device indexes; a
+   distroless or musl base cannot run that binary.
 3. **Risk/impact:** the node container holds the rootless Podman API socket of the
    host user (`/run/user/<uid>/podman/podman.sock`). Anyone who controls the node
    can start containers as that user, and so reach its files and devices. It is
-   not a container boundary.
-4. **Mitigation:** Compose runs the node as uid/gid 1000 only to access the
-   rootless socket. The node has no capabilities, a read-only root, bounded tmpfs,
-   CPU, memory and PIDs, and only the rootless Podman socket, its owner-only state
-   directory and the requested CDI GPU device mounted. It spawns only the pinned
-   sandbox image with `--network=none`, `--read-only`, `--cap-drop=ALL`,
-   `no-new-privileges`, no host volume, memory/CPU/PID limits and only the granted
-   `nvidia.com/gpu=<idx>` devices. The sandbox entrypoint never sees the user's
-   token or identity.
+   not a container boundary. The Ubuntu base also ships a shell and a package
+   manager, so the image is larger and carries more local tooling than a
+   distroless image.
+4. **Mitigation:** the node image bakes `USER 65532`, and Compose overrides it with
+   the host node user's UID/GID (1000 in the reference stack; `deploy-gpu.sh`
+   writes the account it discovered) so the mounted socket is reachable. The
+   Ubuntu base is digest-pinned, the root filesystem is read-only at runtime, and
+   the node has no capabilities, a bounded tmpfs, CPU, memory and PID limits, and
+   only the rootless Podman socket, its owner-only state directory and the
+   requested CDI GPU device mounted. It spawns only the pinned sandbox image with
+   `--network=none`, `--read-only`, `--cap-drop=ALL`, `no-new-privileges`, no host
+   volume, memory/CPU/PID limits and only the granted `nvidia.com/gpu=<idx>`
+   devices. The sandbox entrypoint never sees the user's token or identity.
 5. **Rejected alternatives:** mounting the rootful Docker socket (host-equivalent
    privilege); `--privileged` (same problem); a host systemd unit (keeps the node
    out of the Compose lifecycle the team uses).

@@ -18,7 +18,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # applies to amd64 only; other architectures keep the live ports archive with a
 # warning instead of failing.
 RUN set -eu; \
-    snapshot=20251201T000000Z; \
+    snapshot=20261101T000000Z; \
     arch="$(dpkg --print-architecture)"; \
     if [ "$arch" = "amd64" ]; then \
         target="https://snapshot.ubuntu.com/ubuntu/${snapshot}"; \
@@ -36,8 +36,8 @@ RUN set -eu; \
     else \
         echo "warning: no anonymous dated snapshot for $arch; using the live ports archive for this build" >&2; \
     fi; \
-    apt-get update \
-    && apt-get install --no-install-recommends --yes python3 python3-pip \
+    apt-get -o Acquire::Retries=10 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update \
+    && apt-get -o Acquire::Retries=10 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install --no-install-recommends --yes python3 python3-pip \
     && rm -rf /var/lib/apt/lists/*
 
 # One resolved, hash-locked set: no package is installed outside requirements.txt.

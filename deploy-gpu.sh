@@ -14,12 +14,14 @@ IFS=$'\n\t'
 
 readonly SCRIPT_NAME="deploy-gpu.sh"
 readonly DEFAULT_NODE_IMAGE="ghcr.io/circle-rd/ai-reverse-gpu:nightly"
+# A tag is accepted here because the installer resolves it to its immutable
+# @sha256 digest before writing the stack; reverse-gpu rejects tag-only images.
 readonly DEFAULT_SANDBOX_IMAGE="ghcr.io/circle-rd/jupyverse-gpu:nightly"
 readonly DEFAULT_RELAY="https://relay.circle-cyber.com"
 readonly DEFAULT_ISSUER="https://auth.circle-cyber.com"
 readonly DEFAULT_CLIENT_ID="reverse-agent"
 readonly DEFAULT_SCOPE="openid profile offline_access gpu:serve"
-readonly MIN_DOCKER="23.0.0"
+readonly MIN_DOCKER="27.0.0"
 readonly MIN_COMPOSE="2.20.0"
 
 GPU_TEAM="${GPU_TEAM:-}"
@@ -41,7 +43,6 @@ TARGET_USER=""
 DRY_RUN=0
 SKIP_PULL=0
 SKIP_PACKAGES=0
-RECONFIGURE=0
 
 log() { printf '%s\n' "$*" >&2; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -69,8 +70,7 @@ Usage: $SCRIPT_NAME --team SLUG [options]
   --install-dir DIR      install directory (default: ~/.reverse-gpu)
   --skip-packages        do not install or upgrade Debian packages
   --skip-pull            use local images without pulling them
-  --reconfigure          rewrite configuration in an existing install
-  --user USER            run as this user (only with --as-root)
+  --user USER            run as this user (only when invoked as root)
   --dry-run              show what would be done, change nothing
   -h, --help             this help
 
@@ -97,7 +97,6 @@ while [ $# -gt 0 ]; do
         --install-dir) INSTALL_DIR="${2:?--install-dir needs a value}"; shift ;;
         --skip-packages) SKIP_PACKAGES=1 ;;
         --skip-pull) SKIP_PULL=1 ;;
-        --reconfigure) RECONFIGURE=1 ;;
         --user) TARGET_USER="${2:?--user needs a value}"; shift ;;
         --dry-run) DRY_RUN=1 ;;
         -h|--help) usage; exit 0 ;;
@@ -117,6 +116,52 @@ for v in MAX_JOBS GPU_MEMORY_MB GPU_CPUS GPU_PIDS GPU_TMPFS_MB GPU_MAX_TIMEOUT_S
 done
 [ "$MAX_JOBS" -ge 1 ] && [ "$MAX_JOBS" -le 64 ] || die "--max-jobs must be between 1 and 64"
 [ "$GPU_MAX_TIMEOUT_SECS" -ge 1 ] && [ "$GPU_MAX_TIMEOUT_SECS" -le 86400 ] || die "--max-timeout-secs out of range"
+
+# Reject unusable origins before touching packages or host configuration. The
+# node repeats this check at startup, but failing in the installer is clearer.
+normalize_origin() {
+    local name=$1 url=$2 rest hostport host port
+    case "$url" in
+        *[[:space:]]*|*'@'*|*'?'*|*'#'*) die "$name must be an http(s) origin without credentials, query or fragment" ;;
+        http://*) url=${url%/}; rest=${url#http://} ;;
+        https://*) url=${url%/}; rest=${url#https://} ;;
+        *) die "$name must start with https:// (http:// is only accepted for loopback)" ;;
+    esac
+    case "$rest" in ''|*/*) die "$name must be an origin without a path" ;; esac
+    hostport=$rest
+    case "$hostport" in
+        \[*\]:*)
+            host="${hostport%%]:*}"; host="${host#\[}"
+            port="${hostport##*]:}"
+            ;;
+        \[*\])
+            host="${hostport#\[}"; host="${host%\]}"
+            port=""
+            ;;
+        *:*)
+            host="${hostport%:*}"; port="${hostport##*:}"
+            ;;
+        *)
+            host=$hostport; port=""
+            ;;
+    esac
+    [ -n "$host" ] || die "$name is missing a host"
+    case "$host" in *[!A-Za-z0-9.:-]*) die "$name has an invalid host" ;; esac
+    if [ -n "$port" ]; then
+        case "$port" in *[!0-9]*) die "$name has an invalid port" ;; esac
+    fi
+    case "$url" in
+        http://*)
+            case "$host" in
+                localhost|127.0.0.1|::1) ;;
+                *) die "$name must use https:// outside loopback" ;;
+            esac
+            ;;
+    esac
+    printf '%s' "$url"
+}
+RELAY=$(normalize_origin --relay "$RELAY")
+ISSUER=$(normalize_origin --issuer "$ISSUER")
 
 if [ "$(id -u)" -eq 0 ]; then
     [ -n "$TARGET_USER" ] || TARGET_USER="${SUDO_USER:-}"
@@ -160,6 +205,39 @@ as_user() {
 have() { command -v "$1" >/dev/null 2>&1; }
 STEP() { printf '\n==> %s\n' "$*"; }
 
+# Resolves a tag to its registry digest so the written stack is immutable.
+# Docker inspection reports the digest of the manifest list that was pulled, so
+# multi-architecture images stay portable.
+pin_image() {
+    local image=$1 repo ref digest
+    case "$image" in
+        *@sha256:*)
+            digest=${image##*@sha256:}
+            case "$digest" in
+                ''|*[!0-9a-f]*) die "image $image must be pinned by a 64-character sha256 digest" ;;
+            esac
+            [ "${#digest}" -eq 64 ] || die "image $image must be pinned by a 64-character sha256 digest"
+            printf '%s' "$image"
+            return
+            ;;
+    esac
+    case "${image##*/}" in
+        *:*) : ;;
+        *) die "image $image must carry a tag or a digest" ;;
+    esac
+    repo=${image%:*}
+    if [ "$SKIP_PULL" -eq 0 ]; then
+        log "pulling $image"
+        ${SUDO[@]} docker pull --quiet "$image" >/dev/null || die "cannot pull $image"
+    fi
+    ref=$(${SUDO[@]} docker image inspect "$image" --format '{{index .RepoDigests 0}}' 2>/dev/null) \
+        || die "image $image is not available locally; rerun without --skip-pull"
+    case "$ref" in
+        *'@sha256:'*) printf '%s' "$repo@${ref#*@}" ;;
+        *) die "cannot resolve a digest for $image" ;;
+    esac
+}
+
 STEP "Preparing the operating system"
 if [ "$SKIP_PACKAGES" -eq 0 ]; then
     [ -r /etc/os-release ] || die "/etc/os-release is missing; this installer supports Debian and Ubuntu"
@@ -169,18 +247,34 @@ if [ "$SKIP_PACKAGES" -eq 0 ]; then
         *debian*|*ubuntu*) ;;
         *) die "unsupported distribution: ${PRETTY_NAME:-unknown}; only Debian and Ubuntu are supported" ;;
     esac
-    ${SUDO[@]} apt-get update -qq
-    ${SUDO[@]} apt-get install -y -qq --no-install-recommends \
+    ${SUDO[@]} apt-get -o Acquire::Retries=10 update -qq
+    ${SUDO[@]} apt-get -o Acquire::Retries=10 install -y -qq --no-install-recommends \
         ca-certificates curl gnupg podman iproute2 iputils-ping
-    if ! have docker || ! docker compose version >/dev/null 2>&1 || ! have nvidia-ctk; then
-        if [ ! -f /etc/apt/sources.list.d/docker.list ]; then
-            ${SUDO[@]} install -m 0755 -d /etc/apt/keyrings
-            curl -fsSL https://download.docker.com/linux/debian/gpg | ${SUDO[@]} gpg --dearmor -o /etc/apt/keyrings/docker.gpg
-            ${SUDO[@]} chmod a+r /etc/apt/keyrings/docker.gpg
-            arch=$(dpkg --print-architecture)
+    if ! have docker || ! ${SUDO[@]} docker compose version >/dev/null 2>&1 || ! have nvidia-ctk; then
+        case "${ID:-}" in
+            ubuntu) docker_repo="ubuntu" ;;
+            debian) docker_repo="debian" ;;
+            *)
+                case " ${ID_LIKE:-} " in
+                    *ubuntu*) docker_repo="ubuntu" ;;
+                    *debian*) docker_repo="debian" ;;
+                    *) die "cannot choose a Docker repository for ${PRETTY_NAME:-unknown}" ;;
+                esac
+                ;;
+        esac
+        if [ "$docker_repo" = "ubuntu" ]; then
+            codename="${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}"
+        else
             codename="${VERSION_CODENAME:-bookworm}"
-            echo "deb [arch=$arch signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian $codename stable" \
-                | ${SUDO[@]} tee /etc/apt/sources.list.d/docker.list >/dev/null
+        fi
+        [ -n "$codename" ] || die "cannot determine the distribution codename from /etc/os-release"
+        arch=$(dpkg --print-architecture)
+        docker_line="deb [arch=$arch signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/$docker_repo $codename stable"
+        if [ ! -f /etc/apt/sources.list.d/docker.list ] || ! grep -qxF "$docker_line" /etc/apt/sources.list.d/docker.list; then
+            ${SUDO[@]} install -m 0755 -d /etc/apt/keyrings
+            curl -fsSL "https://download.docker.com/linux/$docker_repo/gpg" | ${SUDO[@]} gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+            ${SUDO[@]} chmod a+r /etc/apt/keyrings/docker.gpg
+            printf '%s\n' "$docker_line" | ${SUDO[@]} tee /etc/apt/sources.list.d/docker.list >/dev/null
         fi
         if [ ! -f /etc/apt/sources.list.d/nvidia-container-toolkit.list ]; then
             curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey \
@@ -189,8 +283,8 @@ if [ "$SKIP_PACKAGES" -eq 0 ]; then
             curl -fsSL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list \
                 | ${SUDO[@]} tee /etc/apt/sources.list.d/nvidia-container-toolkit.list >/dev/null
         fi
-        ${SUDO[@]} apt-get update -qq
-        ${SUDO[@]} apt-get install -y -qq --no-install-recommends \
+        ${SUDO[@]} apt-get -o Acquire::Retries=10 update -qq
+        ${SUDO[@]} apt-get -o Acquire::Retries=10 install -y -qq --no-install-recommends \
             docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin \
             nvidia-container-toolkit
     fi
@@ -200,14 +294,14 @@ fi
 have nvidia-smi || die "nvidia-smi not found; install the NVIDIA driver first (e.g. apt install nvidia-driver) and reboot"
 have nvidia-ctk || die "nvidia-ctk not found after installation; check the NVIDIA Container Toolkit repository"
 
-docker_version=$(docker version --format '{{.Server.Version}}' 2>/dev/null || true)
+docker_version=$(${SUDO[@]} docker version --format '{{.Server.Version}}' 2>/dev/null || true)
 [ -n "$docker_version" ] || die "cannot reach the Docker daemon (is it running?)"
 version_ge() {
     [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" = "$2" ]
 }
 docker_clean=$(printf '%s' "$docker_version" | sed 's/+.*//')
-version_ge "$docker_clean" "$MIN_DOCKER" || die "Docker Engine $MIN_DOCKER or newer is required (found $docker_version)"
-compose_version=$(docker compose version --short 2>/dev/null | sed -e 's/^v//' -e 's/+.*//' || true)
+version_ge "$docker_clean" "$MIN_DOCKER" || die "Docker Engine $MIN_DOCKER or newer is required for CDI device requests (found $docker_version)"
+compose_version=$(${SUDO[@]} docker compose version --short 2>/dev/null | sed -e 's/^v//' -e 's/+.*//' || true)
 [ -n "$compose_version" ] || die "Docker Compose v2 is required"
 version_ge "$compose_version" "$MIN_COMPOSE" || die "Docker Compose $MIN_COMPOSE or newer is required (found $compose_version)"
 
@@ -224,8 +318,12 @@ fi
 grep -qm1 'cdiVersion' /etc/cdi/nvidia.yaml || die "the generated CDI spec is missing cdiVersion"
 log "CDI spec written to /etc/cdi/nvidia.yaml (devices: $(grep -oE 'name: [^ ]+' /etc/cdi/nvidia.yaml | awk '{print $2}' | paste -sd, -))"
 
+STEP "Pinning the node and sandbox image digests"
+NODE_IMAGE=$(pin_image "$NODE_IMAGE")
+SANDBOX_IMAGE=$(pin_image "$SANDBOX_IMAGE")
+
 STEP "Enabling the rootless Podman socket for $TARGET_USER"
-${SUDO[@]} loginctl enable-linger "$TARGET_USER" || log
+${SUDO[@]} loginctl enable-linger "$TARGET_USER" || die "could not enable linger for $TARGET_USER; podman.socket would stop at logout"
 as_user systemctl --user daemon-reload || die "systemd user manager unavailable for $TARGET_USER"
 as_user systemctl --user enable --now podman.socket || die "could not enable podman.socket for $TARGET_USER" 
 SOCKET="/run/user/$TARGET_UID/podman/podman.sock"
@@ -255,6 +353,7 @@ done
     printf '    image: %s\n' "$NODE_IMAGE"
     printf '    container_name: reverse-gpu\n'
     printf '    restart: unless-stopped\n'
+    printf '    stop_grace_period: 40s\n'
     printf '    user: "%s:%s"\n' "$TARGET_UID" "$TARGET_GID"
     printf '    env_file:\n      - .env\n'
     printf '    environment:\n      CONTAINER_HOST: unix:///run/podman/podman.sock\n      HOME: /tmp\n'

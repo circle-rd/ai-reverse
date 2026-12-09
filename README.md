@@ -572,9 +572,11 @@ chmod +x deploy-gpu.sh
 
 It needs Debian or Ubuntu, an NVIDIA driver already installed (`nvidia-smi` must
 work) and sudo rights. Podman older than 5.1 cannot read CDI v0.7 specs, so the
-script regenerates `/etc/cdi/nvidia.yaml` with the v0.5 compatibility flag. Pinning
-images by digest remains available through `--image` and `--sandbox-image`; the
-defaults are the `nightly` tags. See `--help` for the other flags.
+script regenerates `/etc/cdi/nvidia.yaml` with
+`--feature-flag=no-additional-gids-for-device-nodes`, which omits `additionalGids`.
+Pinning images by digest remains available through `--image` and `--sandbox-image`;
+the defaults are the `nightly` tags, which the installer resolves to their digests
+before writing the stack. See `--help` for the other flags.
 
 
 `GPU_NODE_IMAGE` is the node image; `GPU_IMAGE` is the CUDA sandbox started for each
@@ -592,7 +594,9 @@ SciPy, pandas, scikit-learn, xarray, h5py, netCDF4, rasterio, pyproj, Shapely, G
 and Matplotlib (headless `agg` backend). Its package set is hash-locked in
 `requirements.txt`; there is no network at run time, so pass data as job arguments.
 A figure is returned by saving it as PNG bytes (`savefig(buf, format="png")`, then return
-`buf.getvalue()`), within the frame limit of about 768 KiB.
+`buf.getvalue()`), within the frame limit of about 575 KiB. The bytes are
+base64-encoded twice on the way out (the safe-codec result and the NDJSON event
+frame), so a 575 KiB PNG already expands to most of the 1 MiB frame cap.
 
 `GPU_RUNTIME=fake` accepts jobs without starting a container, which is useful
 for a dry run.
