@@ -1,0 +1,38 @@
+[project]
+name = "raiversed-gpu-sandbox-py314"
+version = "0.1.0"
+description = "Python 3.14 sandbox set for the raiversed GPU runner"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+  "cuda-bindings==13.0.3",
+  "cupy-cuda13x[ctk]==14.2.0",
+  "geopandas",
+  "h5py",
+  "ipykernel",
+  "jupyter-client",
+  "matplotlib",
+  "netCDF4",
+  "numpy",
+  "pandas",
+  "pyproj",
+  "rasterio",
+  "scikit-learn",
+  "scipy",
+  "shapely",
+  "torch==2.14.1",
+  "xarray",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu130" }
+
+[tool.uv]
+environments = [
+  "sys_platform == 'linux' and platform_machine == 'x86_64'",
+  "sys_platform == 'linux' and platform_machine == 'aarch64'",
+]

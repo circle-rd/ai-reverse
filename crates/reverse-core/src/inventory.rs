@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::status::AgentStatus;
-use crate::wire::{GpuDevice, HardwareInfo, ModelTag};
+use crate::wire::{GpuDevice, HardwareInfo, ModelTag, PythonVersion, default_python_versions};
 
 /// Most parallel requests an owner may allow on one model.
 pub const MAX_SLOTS_LIMIT: u32 = 100_000;
@@ -183,6 +183,9 @@ pub struct InventoryGpuNode {
     pub gpus: Vec<GpuDevice>,
     /// Concurrent jobs it accepts.
     pub max_jobs: u32,
+    /// Python runtimes it offers.
+    #[serde(default = "default_python_versions")]
+    pub python_versions: Vec<PythonVersion>,
     /// Leases it is running now.
     pub leases: Vec<InventoryGpuLease>,
 }
@@ -310,6 +313,7 @@ mod tests {
                     vram_mb: 24_576,
                 }],
                 max_jobs: 2,
+                python_versions: vec![PythonVersion::Py314],
                 leases: vec![InventoryGpuLease {
                     lease_id: "lease-1".to_owned(),
                     owner_sub: "consumer".to_owned(),
@@ -324,6 +328,13 @@ mod tests {
         assert!(out.contains("\"teamSlug\":\"team-a\""));
         let decoded: InventorySnapshot = serde_json::from_str(&out).unwrap();
         assert_eq!(decoded, snapshot);
+    }
+
+    #[test]
+    fn an_old_relay_node_defaults_to_python_312() {
+        let json = r#"{"nodeId":"node-1","ownerSub":"owner","teamSlug":"team-a","gpus":[],"maxJobs":1,"leases":[]}"#;
+        let node: InventoryGpuNode = serde_json::from_str(json).unwrap();
+        assert_eq!(node.python_versions, vec![PythonVersion::Py312]);
     }
 
     #[test]

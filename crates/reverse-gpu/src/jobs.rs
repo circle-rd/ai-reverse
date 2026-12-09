@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use reverse_core::wire::{GpuEvent, GpuJobRequest, GpuRequestError};
+use reverse_core::wire::{GpuEvent, GpuJobRequest, GpuRequestError, PythonVersion};
 use thiserror::Error;
 
 use tokio::sync::{Mutex, Semaphore, mpsc, watch};
@@ -20,6 +20,8 @@ pub struct JobSpec {
     pub code: String,
     /// Decoded safe-codec arguments.
     pub args: Vec<u8>,
+    /// Python runtime selected for the sandbox.
+    pub python_version: PythonVersion,
     /// Devices granted by the relay.
     pub gpu_indexes: Vec<u32>,
     /// Hard wall-clock limit.
@@ -75,6 +77,8 @@ pub struct JobLimits {
     pub max_timeout: Duration,
     /// Largest GPU count one job may request.
     pub max_gpus: u32,
+    /// Runtime used when the request does not name one.
+    pub default_python: PythonVersion,
 }
 
 struct JobHandle {
@@ -172,6 +176,7 @@ impl JobManager {
             lease_id: request.lease_id.clone(),
             code: request.code,
             args,
+            python_version: request.python_version.unwrap_or(self.limits.default_python),
             gpu_indexes: request.gpu_indexes,
             timeout: Duration::from_secs(request.timeout_secs),
         };
@@ -370,6 +375,7 @@ mod tests {
             timeout_secs: 30,
             lease_id: "lease-1".to_owned(),
             gpu_indexes: vec![0],
+            python_version: None,
         }
     }
 
@@ -379,6 +385,7 @@ mod tests {
             max_jobs,
             max_timeout: Duration::from_secs(60),
             max_gpus: 2,
+            default_python: PythonVersion::Py314,
         }
     }
 
@@ -404,6 +411,60 @@ mod tests {
         assert!(matches!(events.first(), Some(GpuEvent::Started { .. })));
         assert!(matches!(events.last(), Some(GpuEvent::Done { .. })));
         assert!(events.iter().any(|e| matches!(e, GpuEvent::Stdout { .. })));
+    }
+
+    #[tokio::test]
+    async fn an_absent_runtime_uses_the_node_default() {
+        struct Versioned {
+            seen: mpsc::UnboundedSender<PythonVersion>,
+        }
+        impl JobRuntime for Versioned {
+            fn run(
+                &self,
+                spec: JobSpec,
+                events: mpsc::Sender<GpuEvent>,
+                _cancel: watch::Receiver<bool>,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RuntimeError>> + Send>> {
+                let seen = self.seen.clone();
+                Box::pin(async move {
+                    let _ = seen.send(spec.python_version);
+                    let _ = events.send(GpuEvent::Started { lease_secs: 0 }).await;
+                    Ok(())
+                })
+            }
+        }
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+        let manager = JobManager::new(Arc::new(Versioned { seen: seen_tx }), limits(1));
+        let _events = collect(manager.start(request(), &[0]).await.expect("admit")).await;
+        assert_eq!(seen_rx.recv().await, Some(PythonVersion::Py314));
+    }
+
+    #[tokio::test]
+    async fn an_explicit_runtime_is_preserved() {
+        struct Versioned {
+            seen: mpsc::UnboundedSender<PythonVersion>,
+        }
+        impl JobRuntime for Versioned {
+            fn run(
+                &self,
+                spec: JobSpec,
+                events: mpsc::Sender<GpuEvent>,
+                _cancel: watch::Receiver<bool>,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RuntimeError>> + Send>> {
+                let seen = self.seen.clone();
+                Box::pin(async move {
+                    let _ = seen.send(spec.python_version);
+                    let _ = events.send(GpuEvent::Started { lease_secs: 0 }).await;
+                    Ok(())
+                })
+            }
+        }
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+        let manager = JobManager::new(Arc::new(Versioned { seen: seen_tx }), limits(1));
+        let mut request = request();
+        request.python_version = Some(PythonVersion::Py312);
+        let _events = collect(manager.start(request, &[0]).await.expect("admit")).await;
+        assert_eq!(seen_rx.recv().await, Some(PythonVersion::Py312));
     }
 
     #[tokio::test]

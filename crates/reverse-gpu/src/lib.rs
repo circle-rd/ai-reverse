@@ -42,13 +42,19 @@ pub async fn run(config: GpuConfig, shutdown: watch::Receiver<bool>) -> Result<(
         config.max_jobs,
         config.allowed_indexes.clone(),
     );
-    let info = info::probe(&probe_config.0, probe_config.1, &probe_config.2)
-        .await
-        .map(Arc::new)
-        .map_err(RunError::Info)?;
+    let python_versions: Vec<_> = config.images.keys().copied().collect();
+    let info = info::probe(
+        &probe_config.0,
+        probe_config.1,
+        &probe_config.2,
+        &python_versions,
+    )
+    .await
+    .map(Arc::new)
+    .map_err(RunError::Info)?;
     let runtime: Arc<dyn JobRuntime> = match config.runtime {
         config::RuntimeKind::Podman => Arc::new(PodmanRuntime::new(
-            config.image.clone(),
+            config.images.clone(),
             config.memory_mb,
             config.cpus,
             config.pids,
@@ -63,6 +69,7 @@ pub async fn run(config: GpuConfig, shutdown: watch::Receiver<bool>) -> Result<(
             max_jobs: config.max_jobs,
             max_timeout: config.max_timeout,
             max_gpus: u32::try_from(info.gpus.len()).unwrap_or(u32::MAX),
+            default_python: config.default_python,
         },
     ));
     let handler = Arc::new(GpuHandler::new(info.clone(), manager, config.max_job_bytes));

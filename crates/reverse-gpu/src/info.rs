@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use reverse_core::wire::{GpuDevice, GpuInfo, HardwareInfo, HardwareKind};
+use reverse_core::wire::{GpuDevice, GpuInfo, HardwareInfo, HardwareKind, PythonVersion};
 use thiserror::Error;
 
 const SMI_TIMEOUT: Duration = Duration::from_secs(5);
@@ -33,7 +33,12 @@ pub enum GpuInfoError {
 /// (DGX Spark) the driver reports memory as `[N/A]`; there, and only there, the
 /// node falls back to the unified-memory share per configured index. A failing
 /// or absent driver is an error, never a silent fallback.
-pub async fn probe(team: &str, max_jobs: u32, allowed: &[u32]) -> Result<GpuInfo, GpuInfoError> {
+pub async fn probe(
+    team: &str,
+    max_jobs: u32,
+    allowed: &[u32],
+    python_versions: &[PythonVersion],
+) -> Result<GpuInfo, GpuInfoError> {
     // Synchronous filesystem reads stay off the async runtime.
     let detected = tokio::task::spawn_blocking(|| reverse_agent::hardware::detect(Path::new("/")))
         .await
@@ -47,6 +52,7 @@ pub async fn probe(team: &str, max_jobs: u32, allowed: &[u32]) -> Result<GpuInfo
         team_slug: team.to_owned(),
         gpus: devices,
         max_jobs,
+        python_versions: python_versions.to_vec(),
     })
 }
 

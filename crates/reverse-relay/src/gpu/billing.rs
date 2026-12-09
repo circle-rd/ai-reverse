@@ -295,7 +295,7 @@ mod billing_tests {
     use hyper::server::conn::http2;
     use hyper::service::service_fn;
     use hyper_util::rt::{TokioExecutor, TokioIo};
-    use reverse_core::wire::GpuDevice;
+    use reverse_core::wire::{GpuDevice, GpuInfo, PythonVersion};
 
     use crate::gpu::registry::{GpuLimits, GpuRegistry, TunnelSender};
 
@@ -415,18 +415,17 @@ mod billing_tests {
     async fn test_route() -> (GpuRoute, NodeStub) {
         let (sender, stub) = node_stub().await;
         let registry = GpuRegistry::new(std::time::Duration::from_secs(3600));
-        let _node = registry.attach(
-            "team-a".to_owned(),
-            "node-1".to_owned(),
-            "owner-sub".to_owned(),
-            vec![GpuDevice {
+        let info = GpuInfo {
+            team_slug: "team-a".to_owned(),
+            gpus: vec![GpuDevice {
                 index: 0,
                 name: "GPU".to_owned(),
                 vram_mb: 24_576,
             }],
-            1,
-            sender,
-        );
+            max_jobs: 1,
+            python_versions: vec![PythonVersion::Py314],
+        };
+        let _node = registry.attach(&info, "node-1".to_owned(), "owner-sub".to_owned(), sender);
         let limits = GpuLimits {
             max_per_user: 1,
             max_queue: 1,

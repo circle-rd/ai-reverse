@@ -10,7 +10,9 @@ use hyper::upgrade::Upgraded;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use reverse_core::body::{ProxyBody, empty};
 use reverse_core::shutdown::triggered;
-use reverse_core::wire::{GPU_INFO_PATH, GpuInfo, TUNNEL_AUTHORITY, valid_pool_slug};
+use reverse_core::wire::{
+    GPU_INFO_PATH, GpuInfo, PythonVersion, TUNNEL_AUTHORITY, valid_pool_slug,
+};
 
 use crate::auth::Identity;
 use crate::error::TunnelError;
@@ -61,14 +63,9 @@ pub async fn run(
     }
 
     let node_id = identity.node_id();
-    let lease = runtime.registry.attach(
-        info.team_slug.clone(),
-        node_id.clone(),
-        identity.sub.clone(),
-        info.gpus.clone(),
-        info.max_jobs,
-        sender,
-    );
+    let lease = runtime
+        .registry
+        .attach(&info, node_id.clone(), identity.sub.clone(), sender);
     tracing::info!(
         user = %identity.account,
         team = %info.team_slug,
@@ -124,6 +121,16 @@ fn validate_info(info: &GpuInfo) -> Result<(), TunnelError> {
     if info.max_jobs == 0 || info.max_jobs > MAX_JOBS_PER_NODE {
         return Err(TunnelError::Gpu("invalid max jobs".to_owned()));
     }
+    if info.python_versions.is_empty() || info.python_versions.len() > PythonVersion::ALL.len() {
+        return Err(TunnelError::Gpu("invalid Python runtime list".to_owned()));
+    }
+    let mut seen = Vec::new();
+    for version in &info.python_versions {
+        if seen.contains(version) {
+            return Err(TunnelError::Gpu("duplicate Python runtime".to_owned()));
+        }
+        seen.push(*version);
+    }
     let mut seen = Vec::new();
     for gpu in &info.gpus {
         if seen.contains(&gpu.index) {
@@ -148,6 +155,7 @@ mod tests {
                 vram_mb: 1024,
             }],
             max_jobs: 2,
+            python_versions: vec![PythonVersion::Py314],
         }
     }
 
@@ -165,6 +173,12 @@ mod tests {
         assert!(validate_info(&bad).is_err());
         let mut bad = info();
         bad.max_jobs = 0;
+        assert!(validate_info(&bad).is_err());
+        let mut bad = info();
+        bad.python_versions.clear();
+        assert!(validate_info(&bad).is_err());
+        let mut bad = info();
+        bad.python_versions.push(PythonVersion::Py314);
         assert!(validate_info(&bad).is_err());
     }
 }

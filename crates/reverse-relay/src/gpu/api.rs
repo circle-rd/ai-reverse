@@ -13,14 +13,14 @@ use reverse_core::body::{BodyError, ProxyBody, empty, full};
 use reverse_core::forward::error_response;
 use reverse_core::wire::{
     GPU_CANCEL_ROUTE_PREFIX, GPU_JOBS_PATH, GPU_JOBS_SUFFIX, GPU_POOLS_ROUTE_PREFIX, GpuJobRequest,
-    GpuJobSubmission, TUNNEL_AUTHORITY, valid_pool_slug,
+    GpuJobSubmission, TUNNEL_AUTHORITY, X_RAIVERSED_PYTHON, valid_pool_slug,
 };
 use tokio::sync::mpsc;
 
 use crate::auth::AuthState;
 use crate::gpu::authz::MachineClient;
 use crate::gpu::billing;
-use crate::gpu::registry::{AcquireError, GpuLimits, GpuRegistry};
+use crate::gpu::registry::{AcquireError, GpuAsk, GpuLimits, GpuRegistry};
 
 const MAX_GPUS_PER_JOB: u32 = 8;
 const DEFAULT_TIMEOUT_SECS: u64 = 300;
@@ -181,9 +181,12 @@ async fn submit(
     };
     let route = match state
         .registry
-        .acquire(
+        .acquire_with_python(
             pool,
-            submission.gpus,
+            GpuAsk {
+                gpus: submission.gpus,
+                python: submission.python_version,
+            },
             &consumer.sub,
             &lease_id,
             state.limits,
@@ -193,6 +196,7 @@ async fn submit(
     {
         Ok(route) => route,
         Err(AcquireError::UnknownPool | AcquireError::Full) => return pool_unavailable(),
+        Err(AcquireError::PythonUnavailable) => return python_unavailable(&state, pool),
         Err(AcquireError::QueueFull | AcquireError::PerUserLimit | AcquireError::TooManyGpus) => {
             return error_response(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -209,6 +213,7 @@ async fn submit(
         gpus: submission.gpus,
         timeout_secs: timeout,
         gpu_indexes: route.gpus.clone(),
+        python_version: submission.python_version,
     };
     let payload = match serde_json::to_vec(&job) {
         Ok(payload) => payload,
@@ -302,6 +307,12 @@ async fn submit(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
     );
+    if let Some(version) = submission.python_version {
+        answer.headers_mut().insert(
+            header::HeaderName::from_static(X_RAIVERSED_PYTHON),
+            header::HeaderValue::from_static(version.as_str()),
+        );
+    }
     answer
 }
 
@@ -420,6 +431,35 @@ fn pool_unavailable() -> Response<ProxyBody> {
     response
         .headers_mut()
         .insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
+    response
+}
+
+fn python_unavailable(state: &GpuApiState, pool: &str) -> Response<ProxyBody> {
+    let available = state.registry.available_python_versions(pool);
+    let versions: Vec<&str> = available.iter().map(|version| version.as_str()).collect();
+    let message = if versions.is_empty() {
+        "the pool does not offer any Python runtime".to_owned()
+    } else {
+        format!(
+            "the pool does not offer this Python runtime; available: {}",
+            versions.join(", ")
+        )
+    };
+    let body = serde_json::json!({
+        "error": {
+            "message": message,
+            "type": "reverse_error",
+            "param": null,
+            "code": "python_unavailable",
+            "available": versions,
+        }
+    });
+    let mut response = Response::new(full(Bytes::from(body.to_string())));
+    *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
     response
 }
 

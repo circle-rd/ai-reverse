@@ -1,5 +1,8 @@
 //! Wire contract between the agent and the relay.
 
+use std::fmt;
+use std::str::FromStr;
+
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
@@ -84,6 +87,9 @@ pub struct GpuJobSubmission {
     /// Requested wall-clock limit; the relay caps it and the node enforces it.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// Requested Python runtime; absent on old clients, resolved by the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_version: Option<PythonVersion>,
 }
 
 /// Authority used for requests sent through the tunnel; the connection already picks the peer.
@@ -305,6 +311,63 @@ pub struct GpuDevice {
     pub vram_mb: u64,
 }
 
+/// Header the relay adds to a job response with the Python runtime it routed.
+pub const X_RAIVERSED_PYTHON: &str = "x-raiversed-python";
+
+/// Python runtimes a GPU node can offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PythonVersion {
+    /// CPython 3.12.
+    #[serde(rename = "3.12")]
+    Py312,
+    /// CPython 3.13.
+    #[serde(rename = "3.13")]
+    Py313,
+    /// CPython 3.14.
+    #[serde(rename = "3.14")]
+    Py314,
+}
+
+impl PythonVersion {
+    /// Every runtime this build knows, oldest first.
+    pub const ALL: [Self; 3] = [Self::Py312, Self::Py313, Self::Py314];
+
+    /// The wire spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Py312 => "3.12",
+            Self::Py313 => "3.13",
+            Self::Py314 => "3.14",
+        }
+    }
+}
+
+impl fmt::Display for PythonVersion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for PythonVersion {
+    type Err = ();
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "3.12" => Ok(Self::Py312),
+            "3.13" => Ok(Self::Py313),
+            "3.14" => Ok(Self::Py314),
+            _ => Err(()),
+        }
+    }
+}
+
+/// Legacy nodes and relays only ran Python 3.12.
+#[must_use]
+pub fn default_python_versions() -> Vec<PythonVersion> {
+    vec![PythonVersion::Py312]
+}
+
 /// The pool a GPU node serves, served at [`GPU_INFO_PATH`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -315,6 +378,9 @@ pub struct GpuInfo {
     pub gpus: Vec<GpuDevice>,
     /// Concurrent jobs the node accepts.
     pub max_jobs: u32,
+    /// Python runtimes this node offers.
+    #[serde(default = "default_python_versions")]
+    pub python_versions: Vec<PythonVersion>,
 }
 
 /// A job submitted by the relay through the tunnel, served at [`GPU_JOBS_PATH`].
@@ -334,6 +400,9 @@ pub struct GpuJobRequest {
     /// Device indexes the relay granted; the node runs on exactly these.
     #[serde(default)]
     pub gpu_indexes: Vec<u32>,
+    /// Requested Python runtime; absent means the node default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_version: Option<PythonVersion>,
 }
 
 /// Largest `args` payload accepted after base64 decoding.
@@ -866,11 +935,12 @@ mod tests {
                 vram_mb: 122880,
             }],
             max_jobs: 2,
+            python_versions: vec![PythonVersion::Py314],
         };
         let json = serde_json::to_string(&info).unwrap();
         assert_eq!(
             json,
-            r#"{"teamSlug":"team-a","gpus":[{"index":0,"name":"NVIDIA GB10","vramMb":122880}],"maxJobs":2}"#
+            r#"{"teamSlug":"team-a","gpus":[{"index":0,"name":"NVIDIA GB10","vramMb":122880}],"maxJobs":2,"pythonVersions":["3.14"]}"#
         );
         assert_eq!(serde_json::from_str::<GpuInfo>(&json).unwrap(), info);
     }
@@ -884,6 +954,7 @@ mod tests {
             timeout_secs: 30,
             lease_id: "lease".to_owned(),
             gpu_indexes: vec![0],
+            python_version: None,
         };
         assert_eq!(job.decode_args().unwrap(), b"[[],{}]");
         assert_eq!(job.validate(1024, 2, 60, &[0, 1]), Ok(()));
@@ -941,5 +1012,26 @@ mod tests {
             .validate(1024, 2, 60, &[0]),
             Ok(())
         );
+    }
+
+    #[test]
+    fn python_runtimes_round_trip_and_legacy_payloads_default_to_312() {
+        assert_eq!("3.14".parse::<PythonVersion>(), Ok(PythonVersion::Py314));
+        assert!("3.11".parse::<PythonVersion>().is_err());
+        let info: GpuInfo = serde_json::from_str(r#"{"teamSlug":"team-a","gpus":[],"maxJobs":1}"#)
+            .expect("legacy info");
+        assert_eq!(info.python_versions, vec![PythonVersion::Py312]);
+        let info = GpuInfo {
+            team_slug: "team-a".to_owned(),
+            gpus: Vec::new(),
+            max_jobs: 1,
+            python_versions: vec![PythonVersion::Py314],
+        };
+        let json = serde_json::to_string(&info).expect("info json");
+        assert!(json.contains("\"pythonVersions\":[\"3.14\"]"));
+        let submission: GpuJobSubmission =
+            serde_json::from_str(r#"{"code":"return 1","args":"","gpus":1}"#)
+                .expect("legacy submission");
+        assert_eq!(submission.python_version, None);
     }
 }

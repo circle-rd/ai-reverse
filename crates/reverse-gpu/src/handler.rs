@@ -84,6 +84,15 @@ impl GpuHandler {
                 );
             }
         };
+        if let Some(version) = job.python_version
+            && !self.info.python_versions.contains(&version)
+        {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "unsupported_python",
+                "the node does not offer this Python runtime",
+            );
+        }
         let indexes = self.indexes();
         match self.manager.start(job, &indexes).await {
             Ok(events) => ndjson(events),
@@ -193,7 +202,7 @@ fn not_found() -> Response<ProxyBody> {
 mod tests {
     use super::*;
     use crate::jobs::JobManager;
-    use reverse_core::wire::{GpuDevice, GpuInfo};
+    use reverse_core::wire::{GpuDevice, GpuInfo, PythonVersion};
 
     fn info() -> Arc<GpuInfo> {
         Arc::new(GpuInfo {
@@ -204,6 +213,7 @@ mod tests {
                 vram_mb: 24 * 1024,
             }],
             max_jobs: 1,
+            python_versions: vec![PythonVersion::Py314],
         })
     }
 
@@ -253,6 +263,7 @@ mod tests {
                 max_jobs: 1,
                 max_timeout: std::time::Duration::from_secs(60),
                 max_gpus: 1,
+                default_python: PythonVersion::Py314,
             },
         ));
         let handler = GpuHandler::new(info(), manager.clone(), 1024);
@@ -265,6 +276,7 @@ mod tests {
                     timeout_secs: 30,
                     lease_id: "lease-1".to_owned(),
                     gpu_indexes: vec![0],
+                    python_version: None,
                 },
                 &[0],
             )

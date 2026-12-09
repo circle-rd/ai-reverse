@@ -70,9 +70,6 @@ jobs:
           - name: gpu
             context: .
             dockerfile: Dockerfile.gpu
-          - name: gpu-sandbox
-            context: deploy/gpu-image
-            dockerfile: deploy/gpu-image/Dockerfile
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -83,3 +80,87 @@ jobs:
           push: false
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
+  gpu-locks:
+    name: GPU sandbox locks (${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.9.18"
+      - name: Check the lock and its export
+        working-directory: deploy/gpu-image/requirements/${{ matrix.python }}
+        run: |
+          uv lock --check
+          uv export --frozen --no-emit-project --format requirements-txt --no-header -o /tmp/requirements.txt
+          tail -n +3 requirements.txt | diff -u - /tmp/requirements.txt
+
+  gpu-base:
+    name: GPU sandbox base
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      tag: ${{ steps.image.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: image
+        run: echo "tag=ghcr.io/${{ github.repository_owner }}/jupyverse-base:ci-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v6
+        with:
+          context: deploy/gpu-image
+          file: deploy/gpu-image/Dockerfile.base
+          push: true
+          tags: ${{ steps.image.outputs.tag }}
+          cache-from: type=gha,scope=gpu-base
+          cache-to: type=gha,mode=max,scope=gpu-base
+
+  gpu-sandbox:
+    name: GPU sandbox (${{ matrix.python }})
+    needs: gpu-base
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sandbox must stay apt-free
+        run: "! grep -q 'apt-get' deploy/gpu-image/Dockerfile"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: deploy/gpu-image
+          file: deploy/gpu-image/Dockerfile
+          push: false
+          load: true
+          tags: jupyverse-gpu:ci-${{ matrix.python }}
+          build-args: |
+            BASE_IMAGE=${{ needs.gpu-base.outputs.tag }}
+            PYTHON_VERSION=${{ matrix.python }}
+          cache-from: type=gha,scope=gpu-sandbox-${{ matrix.python }}
+          cache-to: type=gha,mode=max,scope=gpu-sandbox-${{ matrix.python }}
+      - name: Import smoke test
+        run: |
+          docker run --rm --entrypoint /opt/venv/bin/python "jupyverse-gpu:ci-${{ matrix.python }}" -c \
+            'import sys, torch, cupy, numpy, scipy, pandas, sklearn, matplotlib, xarray, h5py, netCDF4, rasterio, pyproj, shapely, geopandas; print(sys.version); print(torch.__version__, torch.version.cuda)'

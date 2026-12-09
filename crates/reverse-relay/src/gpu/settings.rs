@@ -48,6 +48,7 @@ impl GpuRegistry {
                     team_slug: team_slug.clone(),
                     gpus: node.gpus.clone(),
                     max_jobs: node.max_jobs,
+                    python_versions: node.python_versions.clone(),
                     leases: node
                         .leases
                         .iter()

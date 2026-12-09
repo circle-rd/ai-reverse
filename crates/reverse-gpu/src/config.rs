@@ -1,11 +1,13 @@
 //! Typed GPU node configuration, validated at startup.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::time::Duration;
 
 use reverse_agent::node::{AuthSettings, NodeConfig};
 use reverse_core::config::{BaseUrl, ConfigError, Env};
-use reverse_core::wire::{GPU_MAX_ARGS_BYTES, valid_pool_slug};
+use reverse_core::wire::{GPU_MAX_ARGS_BYTES, PythonVersion, valid_pool_slug};
 
 const DEFAULT_MAX_JOBS: u32 = 2;
 const DEFAULT_MAX_CODE_BYTES: usize = 4 * 1024 * 1024;
@@ -36,8 +38,10 @@ pub struct GpuConfig {
     pub team: String,
     /// Concurrent jobs accepted.
     pub max_jobs: u32,
-    /// Container image, pinned by digest.
-    pub image: String,
+    /// Sandbox images by Python runtime, each pinned by digest.
+    pub images: BTreeMap<PythonVersion, String>,
+    /// Runtime used when a job does not request one.
+    pub default_python: PythonVersion,
     /// Device indexes the node offers.
     pub allowed_indexes: Vec<u32>,
     /// Sandbox runtime.
@@ -136,13 +140,51 @@ impl GpuConfig {
             ));
         }
 
-        let image = env.required("GPU_IMAGE")?;
-        if !pinned_image(&image) {
-            return Err(ConfigError::invalid(
-                "GPU_IMAGE",
-                "must be pinned by digest (image@sha256:<64 hex>)",
-            ));
-        }
+        let (images, default_python) =
+            match (env.optional("GPU_IMAGES")?, env.optional("GPU_IMAGE")?) {
+                (Some(raw), _) => {
+                    let images = parse_images(&raw)?;
+                    let default = match env.optional("GPU_DEFAULT_PYTHON")? {
+                        Some(raw) => parse_python_version("GPU_DEFAULT_PYTHON", &raw)?,
+                        None => *images
+                            .keys()
+                            .next_back()
+                            .expect("parse_images rejects an empty map"),
+                    };
+                    if !images.contains_key(&default) {
+                        return Err(ConfigError::invalid(
+                            "GPU_DEFAULT_PYTHON",
+                            "the default runtime must be present in GPU_IMAGES",
+                        ));
+                    }
+                    (images, default)
+                }
+                (None, Some(image)) => {
+                    if !pinned_image(&image) {
+                        return Err(ConfigError::invalid(
+                            "GPU_IMAGE",
+                            "must be pinned by digest (image@sha256:<64 hex>)",
+                        ));
+                    }
+                    let default = match env.optional("GPU_DEFAULT_PYTHON")? {
+                        Some(raw) => parse_python_version("GPU_DEFAULT_PYTHON", &raw)?,
+                        None => PythonVersion::Py312,
+                    };
+                    if default != PythonVersion::Py312 {
+                        return Err(ConfigError::invalid(
+                            "GPU_DEFAULT_PYTHON",
+                            "GPU_IMAGE always denotes the Python 3.12 image; use GPU_IMAGES",
+                        ));
+                    }
+                    (BTreeMap::from([(PythonVersion::Py312, image)]), default)
+                }
+                (None, None) => {
+                    return Err(ConfigError::invalid(
+                        "GPU_IMAGES",
+                        "GPU_IMAGES (or the legacy GPU_IMAGE) is required",
+                    ));
+                }
+            };
 
         let allowed_indexes = parse_indexes(&env.required("GPU_ALLOWED_INDEXES")?)?;
         if allowed_indexes.len() > 64 {
@@ -175,7 +217,8 @@ impl GpuConfig {
         let config = Self {
             team,
             max_jobs,
-            image,
+            images,
+            default_python,
             allowed_indexes,
             runtime,
             max_job_bytes: env.bytes("GPU_MAX_JOB_BYTES", DEFAULT_MAX_JOB_BYTES)?,
@@ -255,6 +298,45 @@ pub fn pinned_image(image: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn parse_python_version(key: &str, raw: &str) -> Result<PythonVersion, ConfigError> {
+    PythonVersion::from_str(raw.trim())
+        .map_err(|()| ConfigError::invalid(key, "expected one of 3.12, 3.13 or 3.14"))
+}
+
+fn parse_images(raw: &str) -> Result<BTreeMap<PythonVersion, String>, ConfigError> {
+    let mut images = BTreeMap::new();
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        let Some((version, image)) = entry.split_once('=') else {
+            return Err(ConfigError::invalid(
+                "GPU_IMAGES",
+                "expected comma-separated VERSION=IMAGE entries",
+            ));
+        };
+        let version = parse_python_version("GPU_IMAGES", version)?;
+        let image = image.trim();
+        if image.is_empty() || !pinned_image(image) {
+            return Err(ConfigError::invalid(
+                "GPU_IMAGES",
+                "every image must be pinned by digest (image@sha256:<64 hex>)",
+            ));
+        }
+        if images.insert(version, image.to_owned()).is_some() {
+            return Err(ConfigError::invalid(
+                "GPU_IMAGES",
+                "duplicate Python runtime",
+            ));
+        }
+    }
+    if images.is_empty() {
+        return Err(ConfigError::invalid(
+            "GPU_IMAGES",
+            "at least one VERSION=IMAGE entry is required",
+        ));
+    }
+    Ok(images)
+}
+
 fn parse_indexes(raw: &str) -> Result<Vec<u32>, ConfigError> {
     let mut indexes = Vec::new();
     for part in raw.split(',') {
@@ -327,6 +409,25 @@ mod tests {
         assert!(!pinned_image("ghcr.io/x/y@sha256:short"));
         assert!(pinned_image(BASE[3].1));
         assert!(load(&[("GPU_IMAGE", "ghcr.io/x/y:latest")]).is_err());
+    }
+
+    #[test]
+    fn python_images_are_a_map_and_default_to_the_highest() {
+        let images = "3.12=ghcr.io/x/py312@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,3.14=ghcr.io/x/py314@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let cfg = load(&[("GPU_IMAGES", images)]).unwrap();
+        assert_eq!(cfg.images.len(), 2);
+        assert_eq!(cfg.default_python, PythonVersion::Py314);
+        assert_eq!(
+            cfg.images.get(&PythonVersion::Py312).map(String::as_str),
+            Some(
+                "ghcr.io/x/py312@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            )
+        );
+        assert!(load(&[("GPU_IMAGES", images), ("GPU_DEFAULT_PYTHON", "3.12"),]).is_ok());
+        assert!(load(&[("GPU_IMAGES", images), ("GPU_DEFAULT_PYTHON", "3.13"),]).is_err());
+        assert!(load(&[("GPU_IMAGES", "3.13=ghcr.io/x/y:latest")]).is_err());
+        assert!(load(&[("GPU_IMAGES", "3.99=ghcr.io/x/y@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]).is_err());
+        assert!(load(&[("GPU_IMAGES", "3.14=ghcr.io/x/y@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,3.14=ghcr.io/x/z@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")]).is_err());
     }
 
     #[test]

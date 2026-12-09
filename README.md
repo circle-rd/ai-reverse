@@ -568,37 +568,49 @@ compose stack and starts the node:
 curl -fsSL https://github.com/circle-rd/ai-reverse/releases/latest/download/deploy-gpu.sh -o deploy-gpu.sh
 chmod +x deploy-gpu.sh
 ./deploy-gpu.sh --team team-a
+# To offer the older runtimes as well:
+./deploy-gpu.sh --team team-a --sandbox-images 3.12,3.13,3.14
 ```
 
 It needs Debian or Ubuntu, an NVIDIA driver already installed (`nvidia-smi` must
 work) and sudo rights. Podman older than 5.1 cannot read CDI v0.7 specs, so the
 script regenerates `/etc/cdi/nvidia.yaml` with
 `--feature-flag=no-additional-gids-for-device-nodes`, which omits `additionalGids`.
-Pinning images by digest remains available through `--image` and `--sandbox-image`;
-the defaults are the `nightly` tags, which the installer resolves to their digests
-before writing the stack. `--skip-pull` only reuses images that were pulled from a
-registry, because a locally built tag has no registry digest to pin; pass such an
-image by digest instead. See `--help` for the other flags.
+The installer pulls Python 3.14 by default; `--sandbox-images` adds 3.12/3.13.
+Each `--sandbox-image VERSION=IMAGE` overrides one runtime; tags are resolved to
+their immutable digests before the stack is written. `--skip-pull` reuses the
+node image already in Docker and the sandbox images already in the user's Podman
+store; pass a digest-pinned image for a local build. See `--help` for the other
+flags.
 
 
-`GPU_NODE_IMAGE` is the node image; `GPU_IMAGE` is the CUDA sandbox started for each
-job. On first start the node prints a verification URL and code in the logs; the
-owner approves it. The refresh token is stored in `./gpu-state` with mode 0600, and an
-`invalid_grant` forgets it and re-enrols. Each job runs the pinned sandbox image with
+`GPU_NODE_IMAGE` is the node image; `GPU_IMAGES` maps each installed Python
+runtime to its pinned sandbox image and `GPU_DEFAULT_PYTHON` is used when a job
+does not request one (the installer defaults to 3.14). The legacy single-value
+`GPU_IMAGE` still means Python 3.12. On first start the node prints a verification
+URL and code in the logs; the owner approves it. The refresh token is stored in
+`./gpu-state` with mode 0600, and an `invalid_grant` forgets it and re-enrols.
+Each job runs the pinned sandbox image with
 `--network=none`, `--read-only`, `--cap-drop=ALL`, `no-new-privileges`, no host
 volume, memory/CPU/PID/tmpfs limits and only the granted `nvidia.com/gpu=<idx>`
 devices. The sandbox entrypoint starts a local ipykernel and emits the NDJSON events;
 it never sees the caller's token, identity or IP. Results cross a safe codec (JSON,
 base64 bytes, `.npy` arrays with `allow_pickle=False`); pickle is never used.
 
-The sandbox image (`deploy/gpu-image`) ships PyTorch (CUDA 12.6 wheels), CuPy, NumPy,
-SciPy, pandas, scikit-learn, xarray, h5py, netCDF4, rasterio, pyproj, Shapely, GeoPandas
-and Matplotlib (headless `agg` backend). Its package set is hash-locked in
-`requirements.txt`; there is no network at run time, so pass data as job arguments.
-A figure is returned by saving it as PNG bytes (`savefig(buf, format="png")`, then return
-`buf.getvalue()`), within the frame limit of about 575 KiB. The bytes are
-base64-encoded twice on the way out (the safe-codec result and the NDJSON event
-frame), so a 575 KiB PNG already expands to most of the 1 MiB frame cap.
+The sandbox images (`deploy/gpu-image`) are built on Ubuntu 26.04 with CUDA 13.0
+wheels and ship PyTorch, CuPy, NumPy, SciPy, pandas, scikit-learn, xarray, h5py,
+netCDF4, rasterio, pyproj, Shapely, GeoPandas and Matplotlib (headless `agg`
+backend). One image exists per Python runtime (`3.12`, `3.13`, `3.14`); the
+`raiversed` decorator auto-detects the caller's minor and sends `pythonVersion`,
+and a job whose pool does not offer that runtime fails with an explicit error.
+The CUDA 13.0 wheels run on the R580 driver shipped by DGX Spark (GB10, arm64) and
+on newer drivers; no CUDA 13.5/R620 base is required. The package sets are
+hash-locked per runtime under `deploy/gpu-image/requirements/`; there is no network
+at run time, so pass data as job arguments. A figure is returned by saving it as
+PNG bytes (`savefig(buf, format="png")`, then return `buf.getvalue()`), within the
+frame limit of about 575 KiB. The bytes are base64-encoded twice on the way out
+(the safe-codec result and the NDJSON event frame), so a 575 KiB PNG already
+expands to most of the 1 MiB frame cap.
 
 `GPU_RUNTIME=fake` accepts jobs without starting a container, which is useful
 for a dry run.
@@ -651,7 +663,7 @@ crates/
 └── reverse-relay/   # binary: tunnel termination, token verification, model registrar
 deploy/agent/        # pull-based compose example + .env.example
 deploy/gpu/          # reverse-gpu compose.yml + env example
-deploy/gpu-image/    # pinned CUDA image (Jupyverse/ipykernel runner)
+deploy/gpu-image/    # per-Python CUDA sandbox images (Jupyverse/ipykernel runner)
 deploy/relay/        # Traefik-ready compose example + .env.example
 ```
 

@@ -59,10 +59,6 @@ jobs:
             image_name: ai-reverse-gpu
             context: .
             dockerfile: Dockerfile.gpu
-          - name: gpu-sandbox
-            image_name: jupyverse-gpu
-            context: deploy/gpu-image
-            dockerfile: deploy/gpu-image/Dockerfile
 
     steps:
       - name: Checkout repository
@@ -102,3 +98,101 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
+  gpu-base:
+    name: Build & push (gpu-base)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: deploy/gpu-image
+          file: deploy/gpu-image/Dockerfile.base
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.REGISTRY }}/${{ github.repository_owner }}/jupyverse-base:26.04
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          provenance: false
+          cache-from: type=gha,scope=gpu-base
+          cache-to: type=gha,mode=max,scope=gpu-base
+
+  gpu-sandbox:
+    name: Build & push (gpu-sandbox ${{ matrix.python }})
+    needs: gpu-base
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute tags
+        id: tags
+        run: |
+          image="${{ env.REGISTRY }}/${{ github.repository_owner }}/jupyverse-gpu"
+          version="${GITHUB_REF_NAME#v}"
+          {
+            echo "value<<EOF"
+            echo "$image:${{ matrix.python }}"
+            echo "$image:${{ matrix.python }}-$version"
+            if [ "${{ matrix.python }}" = "3.14" ]; then echo "$image:latest"; fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: deploy/gpu-image
+          file: deploy/gpu-image/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.value }}
+          build-args: |
+            BASE_IMAGE=${{ env.REGISTRY }}/${{ github.repository_owner }}/jupyverse-base:26.04
+            PYTHON_VERSION=${{ matrix.python }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          provenance: false
+          cache-from: type=gha,scope=gpu-sandbox-${{ matrix.python }}
+          cache-to: type=gha,mode=max,scope=gpu-sandbox-${{ matrix.python }}
