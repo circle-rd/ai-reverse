@@ -562,7 +562,14 @@ The reference deployment is [deploy/gpu/compose.yml](deploy/gpu/compose.yml) wit
 [deploy/gpu/reverse-gpu.env.example](deploy/gpu/reverse-gpu.env.example). Requirements on
 the host: rootless Podman with its user socket enabled (`systemctl --user enable
 --now podman.socket`), NVIDIA CDI devices in `/etc/cdi`, and lingering enabled for
-the user (`loginctl enable-linger <user>`).
+the user (`loginctl enable-linger <user>`). For Podman before 5.1, NVIDIA CDI v0.7
+specs are not supported. Configure the toolkit and regenerate its spec with the
+compatibility flag before starting the node:
+
+```sh
+sudo nvidia-ctk config --in-place --set features.no-additional-gids-for-device-nodes
+sudo nvidia-ctk cdi generate --feature-flag=no-additional-gids-for-device-nodes --output=/etc/cdi/nvidia.yaml
+```
 
 Pin both images by digest, then start the node:
 
