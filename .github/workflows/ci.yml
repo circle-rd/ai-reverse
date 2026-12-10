@@ -70,9 +70,6 @@ jobs:
           - name: gpu
             context: .
             dockerfile: Dockerfile.gpu
-          - name: gpu-sandbox
-            context: deploy/gpu-image
-            dockerfile: deploy/gpu-image/Dockerfile
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -83,3 +80,85 @@ jobs:
           push: false
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
+  gpu-locks:
+    name: GPU sandbox locks (${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.9.18"
+      - name: Check the lock and its export
+        working-directory: deploy/gpu-image/requirements/${{ matrix.python }}
+        run: |
+          uv lock --check
+          uv export --frozen --no-emit-project --format requirements-txt --no-header -o /tmp/requirements.txt
+          tail -n +3 requirements.txt | diff -u - /tmp/requirements.txt
+
+  gpu-base:
+    name: GPU sandbox base
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      # Read-only: a pull request validates the base it would publish, it never publishes.
+      - uses: docker/build-push-action@v6
+        with:
+          context: deploy/gpu-image
+          file: deploy/gpu-image/Dockerfile.base
+          push: false
+          cache-from: type=gha,scope=gpu-base
+          cache-to: type=gha,mode=max,scope=gpu-base
+
+  gpu-sandbox:
+    name: GPU sandbox (${{ matrix.python }})
+    needs: gpu-base
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sandbox must stay apt-free
+        run: |
+          if grep -nE '(^|[[:space:]])apt(-get|-fast)?([[:space:]]|$)' deploy/gpu-image/Dockerfile; then
+            echo "the sandbox image must stay apt-free" >&2
+            exit 1
+          fi
+      - uses: docker/setup-buildx-action@v3
+      # A pull request pulls the published base anonymously and publishes nothing: no
+      # registry credential reaches job-controlled content. The base recipe of this commit
+      # is validated by the gpu-base job, and the sandbox is validated against the base it
+      # will consume.
+      - name: Resolve the published base
+        id: base
+        run: |
+          image="ghcr.io/${{ github.repository_owner }}/jupyverse-base"
+          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image:26.04")
+          echo "image=$image@$digest" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v6
+        with:
+          context: deploy/gpu-image
+          file: deploy/gpu-image/Dockerfile
+          push: false
+          load: true
+          tags: jupyverse-gpu:ci-${{ matrix.python }}
+          build-args: |
+            BASE_IMAGE=${{ steps.base.outputs.image }}
+            PYTHON_VERSION=${{ matrix.python }}
+          cache-from: type=gha,scope=gpu-sandbox-${{ matrix.python }}
+          cache-to: type=gha,mode=max,scope=gpu-sandbox-${{ matrix.python }}
+      - name: Import smoke test
+        run: |
+          docker run --rm --entrypoint /opt/venv/bin/python "jupyverse-gpu:ci-${{ matrix.python }}" -c \
+            'import sys, torch, cupy, numpy, scipy, pandas, sklearn, matplotlib, xarray, h5py, netCDF4, rasterio, pyproj, shapely, geopandas; print(sys.version); print(torch.__version__, torch.version.cuda)'

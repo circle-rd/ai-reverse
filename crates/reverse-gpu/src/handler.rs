@@ -13,6 +13,7 @@ use reverse_core::body::{ProxyBody, empty, full};
 use reverse_core::forward::error_response;
 use reverse_core::wire::{
     GPU_CANCEL_SUFFIX, GPU_INFO_PATH, GPU_JOBS_PATH, GpuEvent, GpuInfo, GpuJobRequest,
+    PythonVersion,
 };
 
 use crate::events;
@@ -84,6 +85,15 @@ impl GpuHandler {
                 );
             }
         };
+        if let Some(version) = job.python_version
+            && !offers_python(&self.info.python_versions, version)
+        {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "unsupported_python",
+                "the node does not offer this Python runtime",
+            );
+        }
         let indexes = self.indexes();
         match self.manager.start(job, &indexes).await {
             Ok(events) => ndjson(events),
@@ -158,6 +168,11 @@ fn job_id(path: &str) -> Option<&str> {
     (!id.is_empty() && !id.contains('/')).then_some(id)
 }
 
+/// Whether this node offers the runtime a job asks for.
+fn offers_python(offered: &[PythonVersion], version: PythonVersion) -> bool {
+    offered.contains(&version)
+}
+
 fn ndjson(events: tokio::sync::mpsc::Receiver<GpuEvent>) -> Response<ProxyBody> {
     let mut response = Response::new(events::body(events));
     response.headers_mut().insert(
@@ -193,17 +208,18 @@ fn not_found() -> Response<ProxyBody> {
 mod tests {
     use super::*;
     use crate::jobs::JobManager;
-    use reverse_core::wire::{GpuDevice, GpuInfo};
+    use reverse_core::wire::{GpuDevice, GpuInfo, PythonVersion};
 
     fn info() -> Arc<GpuInfo> {
         Arc::new(GpuInfo {
-            team_slug: "team-a".to_owned(),
+            resource_name: "rig-a".to_owned(),
             gpus: vec![GpuDevice {
                 index: 0,
                 name: "Fake".to_owned(),
                 vram_mb: 24 * 1024,
             }],
             max_jobs: 1,
+            python_versions: vec![PythonVersion::Py314],
         })
     }
 
@@ -253,6 +269,7 @@ mod tests {
                 max_jobs: 1,
                 max_timeout: std::time::Duration::from_secs(60),
                 max_gpus: 1,
+                default_python: PythonVersion::Py314,
             },
         ));
         let handler = GpuHandler::new(info(), manager.clone(), 1024);
@@ -265,6 +282,7 @@ mod tests {
                     timeout_secs: 30,
                     lease_id: "lease-1".to_owned(),
                     gpu_indexes: vec![0],
+                    python_version: None,
                 },
                 &[0],
             )
@@ -281,5 +299,14 @@ mod tests {
         assert_eq!(job_id("/_agent/gpu/jobs/a/b/cancel"), None);
         assert_eq!(job_id("/_agent/gpu/jobs/lease-1"), None);
         assert_eq!(job_id("/_agent/gpu"), None);
+    }
+
+    #[test]
+    fn a_node_answers_only_for_the_runtimes_it_offers() {
+        let offered = [PythonVersion::Py312, PythonVersion::Py314];
+        assert!(offers_python(&offered, PythonVersion::Py312));
+        assert!(offers_python(&offered, PythonVersion::Py314));
+        assert!(!offers_python(&offered, PythonVersion::Py313));
+        assert!(!offers_python(&[], PythonVersion::Py314));
     }
 }

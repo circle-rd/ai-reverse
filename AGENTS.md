@@ -65,7 +65,7 @@ baseline; when a material conflict remains, stop and ask before mutation.
 | `cargo test --workspace --all-targets --all-features --locked` | Unit and integration suite (CI gate) |
 | `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked` | Documentation gate |
 | `cargo audit` | Dependency advisories (CI gate) |
-| `docker build -t reverse-agent -f Dockerfile .`, `docker build -t reverse-relay -f Dockerfile.relay .`, `docker build -t reverse-gpu -f Dockerfile.gpu .`, and `docker build -t jupyverse-gpu -f deploy/gpu-image/Dockerfile deploy/gpu-image` | Container builds (CI gate) |
+| `docker build -t reverse-agent -f Dockerfile .`, `docker build -t reverse-relay -f Dockerfile.relay .`, `docker build -t reverse-gpu -f Dockerfile.gpu .`, `docker build -t jupyverse-base:26.04 -f deploy/gpu-image/Dockerfile.base deploy/gpu-image`, and `docker build --build-arg BASE_IMAGE=jupyverse-base:26.04 --build-arg PYTHON_VERSION=3.14 -t jupyverse-gpu:3.14 -f deploy/gpu-image/Dockerfile deploy/gpu-image` | Container builds (CI gate) |
 
 A change is mergeable only when formatting, Clippy, all tests, documentation,
 `cargo audit`, and the Docker build pass — the exact steps
@@ -245,7 +245,7 @@ The blocking gates are the steps `.github/workflows/ci.yml` runs:
 3. **Tests** — `cargo test --workspace --all-targets --all-features --locked`.
 4. **Documentation** — `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked`.
 5. **Advisories** — `cargo audit`.
-6. **Container** — `docker build -t reverse-agent -f Dockerfile .`, `docker build -t reverse-relay -f Dockerfile.relay .`, `docker build -t reverse-gpu -f Dockerfile.gpu .`, and `docker build -t jupyverse-gpu -f deploy/gpu-image/Dockerfile deploy/gpu-image`.
+6. **Container** — `docker build -t reverse-agent -f Dockerfile .`, `docker build -t reverse-relay -f Dockerfile.relay .`, `docker build -t reverse-gpu -f Dockerfile.gpu .`, `docker build -t jupyverse-base:26.04 -f deploy/gpu-image/Dockerfile.base deploy/gpu-image`, and `docker build --build-arg BASE_IMAGE=jupyverse-base:26.04 --build-arg PYTHON_VERSION=3.14 -t jupyverse-gpu:3.14 -f deploy/gpu-image/Dockerfile deploy/gpu-image`.
 
 `[lints.clippy] all = "deny"` and `[lints.rust] unsafe_code = "forbid"` in
 `Cargo.toml` must not be weakened. Warnings are errors. Do not add
@@ -455,7 +455,10 @@ private helpers.
 - User-visible behavior changes need tests and documentation in the same change.
 - Release tags are `v*`; the agent, relay, GPU node and GPU sandbox images publish
   `nightly` from manual dispatch and semver plus `latest` from tags, for
-  `linux/amd64` and `linux/arm64`. The GPU node image contains the static binary
+  `linux/amd64` and `linux/arm64`. The sandbox publishes one image per Python
+  runtime (`3.12`, `3.13`, `3.14`) and a separately built `jupyverse-base` image;
+  `nightly` stays an alias of the Python 3.12 sandbox for old nodes. The GPU node
+  image contains the static binary
   and the `podman-remote` client; it drives the host's rootless Podman socket
   (exception E4). Each release also carries `deploy-gpu.sh` and
   `deploy-gpu.sh.sha256`, the one-line GPU node installer (system dependencies,

@@ -5,5 +5,7 @@
 .env.*
 !.env.example
 /validation/
+# Relay spool volume created by deploy/relay/compose.example.yml
+deploy/relay/relay-state/
 
 __pycache__/

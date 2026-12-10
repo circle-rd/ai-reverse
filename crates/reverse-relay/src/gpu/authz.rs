@@ -1,7 +1,7 @@
 //! The relay's machine identity: auth-service decisions, usage and the wallet.
 
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use http::{StatusCode, header};
 use reqwest::{Client, Url, redirect};
@@ -9,13 +9,13 @@ use reverse_core::secret::SecretString;
 use serde::Deserialize;
 use thiserror::Error;
 
-const TOKEN_SCOPE: &str = "gateway:gpu:authorize gateway:gpu:attach wallet:read wallet:debit";
+const TOKEN_SCOPE: &str =
+    "gateway:gpu:authorize gateway:gpu:attach wallet:read wallet:debit resources:read";
 const TIMEOUT: Duration = Duration::from_secs(15);
 const TOKEN_TTL: Duration = Duration::from_secs(240);
 const AUTHORIZE_PATH: &str = "/api/internal/gateway/gpu/authorize";
 const ATTACH_PATH: &str = "/api/internal/gateway/gpu/attach";
-const POOLS_SYNC_PATH: &str = "/api/internal/gateway/gpu/pools/sync";
-const USAGE_PATH: &str = "/api/internal/gateway/usage";
+const ACCESSIBLE_PATH: &str = "/api/internal/gateway/accessible-resources";
 const WALLET_PATH: &str = "/api/internal/wallet/users";
 
 /// A machine call failed.
@@ -66,7 +66,31 @@ pub struct MachineClient {
     discovery: Mutex<Option<Discovery>>,
 }
 
-/// The fail-closed answer of auth-service for one `(token, pool)` pair.
+/// What `attach` returns once the node resource is declared.
+#[derive(Debug, Clone)]
+pub struct AttachOutcome {
+    /// Canonical `gpu://u-<user>/<name>` URI of the declared resource.
+    pub resource_uri: String,
+}
+
+#[derive(Deserialize)]
+struct AttachAnswer {
+    #[serde(rename = "resourceUri")]
+    resource_uri: String,
+}
+
+#[derive(Deserialize)]
+struct AccessibleAnswer {
+    resources: Vec<AccessibleResource>,
+}
+
+#[derive(Deserialize)]
+struct AccessibleResource {
+    #[serde(rename = "resourceUri")]
+    resource_uri: String,
+}
+
+/// The fail-closed answer of auth-service for one `(token, resource)` pair.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Decision {
@@ -142,14 +166,19 @@ impl MachineClient {
         cost_usd: &str,
         idempotency_key: &str,
         application_slug: &str,
+        metadata: Option<serde_json::Value>,
     ) -> Result<(), GpuAuthError> {
-        let url = wallet_url(&self.issuer, sub, Some("usage"))?;
-        let body = serde_json::to_vec(&serde_json::json!({
+        let mut body = serde_json::json!({
             "costUsd": cost_usd,
             "idempotencyKey": idempotency_key,
             "applicationSlug": application_slug,
-        }))
-        .map_err(|error| GpuAuthError::Encode(error.to_string()))?;
+        });
+        if let Some(metadata) = metadata {
+            body["metadata"] = metadata;
+        }
+        let body =
+            serde_json::to_vec(&body).map_err(|error| GpuAuthError::Encode(error.to_string()))?;
+        let url = wallet_url(&self.issuer, sub, Some("usage"))?;
         let response = self
             .http
             .post(url)
@@ -164,11 +193,15 @@ impl MachineClient {
         }
     }
 
-    /// Fails closed unless the node owner belongs to the team.
-    pub async fn attach(&self, owner_sub: &str, team_slug: &str) -> Result<(), GpuAuthError> {
+    /// Declares the node as a user-owned resource; idempotent.
+    pub async fn attach(
+        &self,
+        owner_sub: &str,
+        resource_name: &str,
+    ) -> Result<AttachOutcome, GpuAuthError> {
         let body = serde_json::to_vec(&serde_json::json!({
             "ownerSub": owner_sub,
-            "teamSlug": team_slug,
+            "resourceName": resource_name,
         }))
         .map_err(|error| GpuAuthError::Encode(error.to_string()))?;
         let response = self
@@ -179,36 +212,81 @@ impl MachineClient {
             .body(body)
             .send()
             .await?;
-        match response.status() {
-            StatusCode::OK => Ok(()),
-            status => Err(GpuAuthError::Status(status)),
+        if response.status() != StatusCode::OK {
+            return Err(GpuAuthError::Status(response.status()));
         }
+        let body: AttachAnswer = response
+            .json()
+            .await
+            .map_err(|error| GpuAuthError::Answer(error.to_string()))?;
+        if !reverse_core::wire::valid_gpu_resource_uri(&body.resource_uri) {
+            return Err(GpuAuthError::Answer(
+                "attach returned an invalid resource URI".to_owned(),
+            ));
+        }
+        // The node is registered under the URI auth-service answers with: a URI naming
+        // another resource would attach this node to a resource its owner never declared.
+        if resource_name_of(&body.resource_uri) != Some(resource_name) {
+            return Err(GpuAuthError::Answer(
+                "attach returned another resource than the one declared".to_owned(),
+            ));
+        }
+        Ok(AttachOutcome {
+            resource_uri: body.resource_uri,
+        })
     }
 
-    /// Declares the pool in auth-service; idempotent.
-    pub async fn sync_pool(&self, team_slug: &str) -> Result<(), GpuAuthError> {
-        let body = serde_json::to_vec(&serde_json::json!({
-            "pools": [ { "teamSlug": team_slug } ],
-        }))
-        .map_err(|error| GpuAuthError::Encode(error.to_string()))?;
+    /// Lists the GPU resources the forwarded user token may reach.
+    pub async fn accessible_resources(
+        &self,
+        token: &str,
+        pool: Option<&str>,
+    ) -> Result<Vec<String>, GpuAuthError> {
+        let mut body = serde_json::json!({ "token": token, "scheme": "gpu" });
+        if let Some(pool) = pool {
+            body["pool"] = serde_json::Value::String(pool.to_owned());
+        }
         let response = self
             .http
-            .post(format!("{}{POOLS_SYNC_PATH}", self.issuer))
+            .post(format!("{}{ACCESSIBLE_PATH}", self.issuer))
             .bearer_auth(self.token().await?.expose())
             .header(header::CONTENT_TYPE, "application/json")
-            .body(body)
+            .body(
+                serde_json::to_vec(&body)
+                    .map_err(|error| GpuAuthError::Encode(error.to_string()))?,
+            )
             .send()
             .await?;
-        match response.status() {
-            StatusCode::OK => Ok(()),
-            status => Err(GpuAuthError::Status(status)),
+        if response.status() != StatusCode::OK {
+            return Err(GpuAuthError::Status(response.status()));
         }
+        let answer: AccessibleAnswer = response
+            .json()
+            .await
+            .map_err(|error| GpuAuthError::Answer(error.to_string()))?;
+        // A malformed entry is a broken answer, not an absent grant: reporting it keeps this
+        // path consistent with `attach`, which refuses the same condition.
+        let mut uris = Vec::with_capacity(answer.resources.len());
+        for resource in answer.resources {
+            if !reverse_core::wire::valid_gpu_resource_uri(&resource.resource_uri) {
+                return Err(GpuAuthError::Answer(
+                    "an accessible resource is not a gpu://u-<user>/<name> URI".to_owned(),
+                ));
+            }
+            uris.push(resource.resource_uri);
+        }
+        Ok(uris)
     }
 
-    /// Asks auth-service for the fail-closed decision on `(token, pool)`.
-    pub async fn authorize(&self, token: &str, pool: &str) -> Result<Decision, GpuAuthError> {
-        let body = serde_json::to_vec(&serde_json::json!({ "token": token, "pool": pool }))
-            .map_err(|error| GpuAuthError::Encode(error.to_string()))?;
+    /// Asks auth-service for the fail-closed decision on `(token, resource)`.
+    pub async fn authorize(
+        &self,
+        token: &str,
+        resource_uri: &str,
+    ) -> Result<Decision, GpuAuthError> {
+        let body =
+            serde_json::to_vec(&serde_json::json!({ "token": token, "resource": resource_uri }))
+                .map_err(|error| GpuAuthError::Encode(error.to_string()))?;
         let response = self
             .http
             .post(format!("{}{AUTHORIZE_PATH}", self.issuer))
@@ -238,60 +316,6 @@ impl MachineClient {
             ));
         }
         Ok(decision)
-    }
-
-    /// Records the provider cost of a finished job; retries are idempotent server-side.
-    pub async fn record_usage(
-        &self,
-        decision_id: &str,
-        resource_id: &str,
-        resource_uri: &str,
-        lease_id: &str,
-        provider_sub: &str,
-        cost_usd: &str,
-    ) -> Result<(), GpuAuthError> {
-        let request_id = sha256_hex(lease_id.as_bytes());
-        let body = serde_json::to_vec(&serde_json::json!({
-            "decisionId": decision_id,
-            "resourceId": resource_id,
-            "resourceUri": resource_uri,
-            "requestId": request_id,
-            "occurredAt": rfc3339_now(),
-            "usageSource": "provider",
-            "costUsd": cost_usd,
-            "promptTokens": null,
-            "completionTokens": null,
-            "totalTokens": null,
-            "providerSub": provider_sub,
-        }))
-        .map_err(|error| GpuAuthError::Encode(error.to_string()))?;
-        for attempt in 1..=3 {
-            let response = self
-                .http
-                .post(format!("{}{USAGE_PATH}", self.issuer))
-                .bearer_auth(self.token().await?.expose())
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(body.clone())
-                .send()
-                .await;
-            match response {
-                Ok(response) if response.status().is_success() => return Ok(()),
-                Ok(response) => {
-                    if attempt == 3 {
-                        return Err(GpuAuthError::Status(response.status()));
-                    }
-                }
-                Err(error) => {
-                    if attempt == 3 {
-                        return Err(GpuAuthError::Http(error));
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(300 * attempt)).await;
-        }
-        Err(GpuAuthError::Answer(
-            "the usage could not be recorded".to_owned(),
-        ))
     }
 
     async fn get(&self, url: &str) -> Result<reqwest::Response, GpuAuthError> {
@@ -382,6 +406,13 @@ fn form_body(fields: &[(&str, &str)]) -> Result<String, GpuAuthError> {
     Ok(url.query().unwrap_or_default().to_owned())
 }
 
+/// The name segment of a `gpu://u-<user>/<name>` URI.
+fn resource_name_of(uri: &str) -> Option<&str> {
+    uri.strip_prefix("gpu://")?
+        .split_once('/')
+        .map(|(_, name)| name)
+}
+
 fn wallet_url(base: &str, sub: &str, suffix: Option<&str>) -> Result<String, GpuAuthError> {
     let mut url = Url::parse(&format!("{base}{WALLET_PATH}/"))
         .map_err(|error| GpuAuthError::Encode(error.to_string()))?;
@@ -409,46 +440,19 @@ fn is_loopback(host: Option<&str>) -> bool {
     }
 }
 
-/// SHA-256 of the lease id, the 64-hex request id the usage contract wants.
-#[must_use]
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
-    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// `YYYY-MM-DDTHH:MM:SSZ` from the wall clock, without a calendar dependency.
-#[must_use]
-pub fn rfc3339_now() -> String {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs());
-    let days = i64::try_from(seconds / 86_400).unwrap_or(0);
-    let time = seconds % 86_400;
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        time / 3600,
-        (time % 3600) / 60,
-        time % 60
-    )
-}
-
-/// Howard Hinnant's `civil_from_days`, valid for the accounting window.
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use http::{Request, Response};
+    use http_body_util::BodyExt;
+    use hyper::body::Incoming;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use reverse_core::body::full;
+
     use super::*;
 
     #[test]
@@ -462,26 +466,200 @@ mod tests {
     }
 
     #[test]
-    fn the_usage_request_id_is_the_sha256_of_the_lease() {
-        let id = sha256_hex(b"lease-1");
-        assert_eq!(id.len(), 64);
-        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn the_timestamp_is_an_rfc3339_utc_instant() {
-        let now = rfc3339_now();
-        assert_eq!(now.len(), 20);
-        assert!(now.ends_with('Z'));
-        assert_eq!(now.as_bytes()[4], b'-');
-        assert_eq!(now.as_bytes()[10], b'T');
-    }
-
-    #[test]
     fn the_client_credentials_body_carries_every_scope() {
         let body = form_body(&[("grant_type", "client_credentials"), ("scope", TOKEN_SCOPE)])
             .expect("body");
         assert!(body.contains("gateway%3Agpu%3Aauthorize"));
         assert!(body.contains("wallet%3Adebit"));
+    }
+
+    /// The canned answers of the stand-in auth-service.
+    #[derive(Clone)]
+    struct Answers {
+        attach: String,
+        accessible: Vec<String>,
+    }
+
+    /// A stand-in auth-service on loopback; returns its origin and every `(path, body)` it saw.
+    async fn auth_service(
+        answers: Answers,
+    ) -> (String, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let origin = format!("http://{}", listener.local_addr().expect("addr"));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let issuer = origin.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let answers = answers.clone();
+                let recorded = recorded.clone();
+                let issuer = issuer.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |request: Request<Incoming>| {
+                        let answers = answers.clone();
+                        let recorded = recorded.clone();
+                        let issuer = issuer.clone();
+                        async move {
+                            let path = request.uri().path().to_owned();
+                            let body = request
+                                .into_body()
+                                .collect()
+                                .await
+                                .expect("body")
+                                .to_bytes();
+                            recorded
+                                .lock()
+                                .expect("recorded")
+                                .push((path.clone(), String::from_utf8_lossy(&body).into_owned()));
+                            let (status, json) = match path.as_str() {
+                                "/.well-known/openid-configuration" => (
+                                    StatusCode::OK,
+                                    serde_json::json!({
+                                        "issuer": issuer,
+                                        "token_endpoint": format!("{issuer}/token"),
+                                    }),
+                                ),
+                                "/token" => (
+                                    StatusCode::OK,
+                                    serde_json::json!({"access_token": "token", "expires_in": 300}),
+                                ),
+                                ATTACH_PATH => (
+                                    StatusCode::OK,
+                                    serde_json::json!({"resourceUri": answers.attach}),
+                                ),
+                                ACCESSIBLE_PATH => (
+                                    StatusCode::OK,
+                                    serde_json::json!({
+                                        "resources": answers
+                                            .accessible
+                                            .iter()
+                                            .map(|uri| serde_json::json!({"resourceUri": uri}))
+                                            .collect::<Vec<_>>(),
+                                    }),
+                                ),
+                                AUTHORIZE_PATH => (
+                                    StatusCode::OK,
+                                    serde_json::json!({
+                                        "decision": "allow",
+                                        "decisionId": "decision-1",
+                                        "applicationSlug": "demo",
+                                        "resourceUri": "gpu://u-a/rig",
+                                        "resourceId": "resource-1",
+                                    }),
+                                ),
+                                _ => (StatusCode::NOT_FOUND, serde_json::json!({})),
+                            };
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(status)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .body(full(Bytes::from(json.to_string())))
+                                    .expect("response"),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        (origin, seen)
+    }
+
+    fn client(origin: &str) -> MachineClient {
+        MachineClient::new(
+            origin,
+            "reverse-relay".to_owned(),
+            SecretString::new("secret".to_owned()),
+        )
+        .expect("client")
+    }
+
+    #[tokio::test]
+    async fn attach_returns_the_resource_that_was_declared() {
+        let (origin, _seen) = auth_service(Answers {
+            attach: "gpu://u-a/rig".to_owned(),
+            accessible: Vec::new(),
+        })
+        .await;
+        let outcome = client(&origin)
+            .attach("owner-sub", "rig")
+            .await
+            .expect("attached");
+        assert_eq!(outcome.resource_uri, "gpu://u-a/rig");
+    }
+
+    #[tokio::test]
+    async fn attach_refuses_a_uri_that_names_another_resource() {
+        let (origin, _seen) = auth_service(Answers {
+            attach: "gpu://u-a/other".to_owned(),
+            accessible: Vec::new(),
+        })
+        .await;
+        assert!(matches!(
+            client(&origin).attach("owner-sub", "rig").await,
+            Err(GpuAuthError::Answer(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn attach_refuses_an_invalid_uri() {
+        let (origin, _seen) = auth_service(Answers {
+            attach: "gpu://team-a".to_owned(),
+            accessible: Vec::new(),
+        })
+        .await;
+        assert!(matches!(
+            client(&origin).attach("owner-sub", "rig").await,
+            Err(GpuAuthError::Answer(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn accessible_resources_are_listed_and_a_malformed_entry_is_refused() {
+        let (origin, _seen) = auth_service(Answers {
+            attach: "gpu://u-a/rig".to_owned(),
+            accessible: vec!["gpu://u-a/rig".to_owned(), "gpu://u-b/other".to_owned()],
+        })
+        .await;
+        let uris = client(&origin)
+            .accessible_resources("token", None)
+            .await
+            .expect("list");
+        assert_eq!(uris, vec!["gpu://u-a/rig", "gpu://u-b/other"]);
+
+        let (origin, _seen) = auth_service(Answers {
+            attach: "gpu://u-a/rig".to_owned(),
+            accessible: vec!["gpu://u-a/rig".to_owned(), "Team-A".to_owned()],
+        })
+        .await;
+        assert!(matches!(
+            client(&origin).accessible_resources("token", None).await,
+            Err(GpuAuthError::Answer(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn authorize_asks_for_the_resource_and_not_a_pool() {
+        let (origin, seen) = auth_service(Answers {
+            attach: "gpu://u-a/rig".to_owned(),
+            accessible: Vec::new(),
+        })
+        .await;
+        let decision = client(&origin)
+            .authorize("token", "gpu://u-a/rig")
+            .await
+            .expect("decision");
+        assert_eq!(decision.decision, "allow");
+        let recorded = seen.lock().expect("recorded");
+        let (_, body) = recorded
+            .iter()
+            .find(|(path, _)| path == AUTHORIZE_PATH)
+            .expect("an authorize call");
+        assert!(body.contains("\"resource\":\"gpu://u-a/rig\""));
+        assert!(!body.contains("pool"));
     }
 }

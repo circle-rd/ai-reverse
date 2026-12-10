@@ -89,6 +89,9 @@ pub enum RelayError {
     /// The GPU machine client could not be built.
     #[error("cannot build the GPU machine client: {0}")]
     Gpu(#[source] reqwest::Error),
+    /// The GPU usage reporter's HTTP client could not be built.
+    #[error("cannot build the GPU usage reporter client: {0}")]
+    Usage(#[source] reqwest::Error),
 }
 
 /// An agent's tunnel could not be established or kept.

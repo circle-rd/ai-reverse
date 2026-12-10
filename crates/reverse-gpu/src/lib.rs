@@ -1,4 +1,4 @@
-//! GPU node: shares the GPUs of a team through the relay.
+//! GPU node: shares the machine's GPUs as a resource through the relay.
 
 pub mod config;
 mod events;
@@ -38,17 +38,23 @@ pub enum RunError {
 /// Runs the GPU node until `shutdown` flips to `true`.
 pub async fn run(config: GpuConfig, shutdown: watch::Receiver<bool>) -> Result<(), RunError> {
     let probe_config = (
-        config.team.clone(),
+        config.resource_name.clone(),
         config.max_jobs,
         config.allowed_indexes.clone(),
     );
-    let info = info::probe(&probe_config.0, probe_config.1, &probe_config.2)
-        .await
-        .map(Arc::new)
-        .map_err(RunError::Info)?;
+    let python_versions: Vec<_> = config.images.keys().copied().collect();
+    let info = info::probe(
+        &probe_config.0,
+        probe_config.1,
+        &probe_config.2,
+        &python_versions,
+    )
+    .await
+    .map(Arc::new)
+    .map_err(RunError::Info)?;
     let runtime: Arc<dyn JobRuntime> = match config.runtime {
         config::RuntimeKind::Podman => Arc::new(PodmanRuntime::new(
-            config.image.clone(),
+            config.images.clone(),
             config.memory_mb,
             config.cpus,
             config.pids,
@@ -63,11 +69,12 @@ pub async fn run(config: GpuConfig, shutdown: watch::Receiver<bool>) -> Result<(
             max_jobs: config.max_jobs,
             max_timeout: config.max_timeout,
             max_gpus: u32::try_from(info.gpus.len()).unwrap_or(u32::MAX),
+            default_python: config.default_python,
         },
     ));
     let handler = Arc::new(GpuHandler::new(info.clone(), manager, config.max_job_bytes));
     tracing::info!(
-        team = %config.team,
+        resource = %config.resource_name,
         gpus = %gpu_summary(&info),
         max_jobs = config.max_jobs,
         "gpu.starting"

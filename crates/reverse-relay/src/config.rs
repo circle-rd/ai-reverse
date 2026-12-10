@@ -41,6 +41,8 @@ pub struct GpuConfig {
     pub max_job_bytes: usize,
     /// Where a consumer tops up; included in the 402 answer when set.
     pub topup_url: Option<String>,
+    /// Durable file the usage events wait in while the receiver is down.
+    pub usage_spool: std::path::PathBuf,
 }
 
 /// Where the relay pushes its inventory and receives the owners' settings.
@@ -48,6 +50,9 @@ pub struct GpuConfig {
 pub struct InventoryConfig {
     /// The receiver's endpoint.
     pub url: String,
+    /// Endpoint receiving finished-job usage events; defaults to the inventory URL with the
+    /// last path segment replaced by `usage`.
+    pub usage_url: String,
     /// Shared secret that signs each push.
     pub secret: SecretString,
     /// Names this relay in the receiver's records.
@@ -233,8 +238,17 @@ fn gpu_config<F: Fn(&str) -> Option<String>>(
 ) -> Result<Option<GpuConfig>, ConfigError> {
     let client_id = env.optional("RELAY_GPU_CLIENT_ID")?;
     let client_secret = env.secret("RELAY_GPU_CLIENT_SECRET")?;
+    let spool = env.optional("RELAY_GPU_USAGE_SPOOL")?;
     match (client_id, client_secret) {
-        (None, None) => Ok(None),
+        (None, None) => {
+            if spool.is_some() {
+                return Err(ConfigError::invalid(
+                    "RELAY_GPU_USAGE_SPOOL",
+                    "needs RELAY_GPU_CLIENT_ID",
+                ));
+            }
+            Ok(None)
+        }
         (Some(client_id), Some(client_secret)) => {
             if client_id.trim().is_empty() {
                 return Err(ConfigError::invalid(
@@ -242,6 +256,27 @@ fn gpu_config<F: Fn(&str) -> Option<String>>(
                     "must not be empty",
                 ));
             }
+            // A spool in a shared temporary directory is neither durable nor private: another
+            // local user could pre-create the file and have its lines replayed under the
+            // relay's signature. The operator names a path in a volume it controls.
+            let usage_spool = match spool {
+                Some(raw) => {
+                    let path = std::path::PathBuf::from(raw);
+                    if !path.is_absolute() {
+                        return Err(ConfigError::invalid(
+                            "RELAY_GPU_USAGE_SPOOL",
+                            "expected an absolute path in a durable volume",
+                        ));
+                    }
+                    path
+                }
+                None => {
+                    return Err(ConfigError::invalid(
+                        "RELAY_GPU_USAGE_SPOOL",
+                        "GPU sharing requires a durable spool for usage events the receiver has not confirmed",
+                    ));
+                }
+            };
             let max_per_user = env.bytes("RELAY_GPU_MAX_PER_USER", 2)?;
             if max_per_user == 0 || max_per_user > 64 {
                 return Err(ConfigError::invalid(
@@ -270,6 +305,7 @@ fn gpu_config<F: Fn(&str) -> Option<String>>(
                 lease_cap: env.duration_secs("RELAY_GPU_LEASE_CAP_SECS", 3600)?,
                 max_job_bytes: env.bytes("RELAY_GPU_MAX_JOB_BYTES", 16 * 1024 * 1024)?,
                 topup_url,
+                usage_spool,
             }))
         }
         _ => Err(ConfigError::invalid(
@@ -309,7 +345,11 @@ fn inventory_config<F: Fn(&str) -> Option<String>>(
     env: &Env<F>,
 ) -> Result<Option<InventoryConfig>, ConfigError> {
     let Some(url) = env.optional("RELAY_INVENTORY_URL")? else {
-        for key in ["RELAY_INVENTORY_SECRET", "RELAY_INVENTORY_RELAY_ID"] {
+        for key in [
+            "RELAY_INVENTORY_SECRET",
+            "RELAY_INVENTORY_RELAY_ID",
+            "RELAY_USAGE_URL",
+        ] {
             if env.optional(key)?.is_some() || env.optional(&format!("{key}_FILE"))?.is_some() {
                 return Err(ConfigError::invalid(key, "needs RELAY_INVENTORY_URL"));
             }
@@ -328,12 +368,29 @@ fn inventory_config<F: Fn(&str) -> Option<String>>(
             "expected 1 to 63 lowercase letters, digits or dashes",
         ));
     }
+    let parsed = parse_https_url("RELAY_INVENTORY_URL", &url)?;
+    let usage_url = match env.optional("RELAY_USAGE_URL")? {
+        Some(value) => parse_https_url("RELAY_USAGE_URL", &value)?,
+        None => derive_usage_url(&parsed)?,
+    };
     Ok(Some(InventoryConfig {
-        url: parse_https_url("RELAY_INVENTORY_URL", &url)?,
+        url: parsed,
+        usage_url,
         secret: env.required_secret("RELAY_INVENTORY_SECRET")?,
         relay_id,
         interval: env.duration_secs("RELAY_INVENTORY_INTERVAL_SECS", 15)?,
     }))
+}
+
+/// Points the usage receiver at the inventory receiver's sibling `usage` path.
+fn derive_usage_url(inventory_url: &str) -> Result<String, ConfigError> {
+    let url = Url::parse(inventory_url)
+        .map_err(|_| ConfigError::invalid("RELAY_INVENTORY_URL", "not a valid URL"))?;
+    let path = url.path().trim_end_matches('/').to_owned();
+    let base = path.rfind('/').map(|i| &path[..i]).unwrap_or("");
+    let mut derived = url.clone();
+    derived.set_path(&format!("{base}/usage"));
+    Ok(derived.to_string())
 }
 
 fn socket_addr<F: Fn(&str) -> Option<String>>(
@@ -635,6 +692,10 @@ mod tests {
             inventory.url,
             "https://raiversed.example.com/webhooks/relay/inventory"
         );
+        assert_eq!(
+            inventory.usage_url,
+            "https://raiversed.example.com/webhooks/relay/usage"
+        );
         assert_eq!(inventory.relay_id, "relay-eu-1");
         assert_eq!(inventory.interval, Duration::from_secs(15));
     }
@@ -645,6 +706,10 @@ mod tests {
         pairs.extend([
             ("RELAY_GPU_CLIENT_ID", "reverse-relay"),
             ("RELAY_GPU_CLIENT_SECRET", "secret"),
+            (
+                "RELAY_GPU_USAGE_SPOOL",
+                "/var/lib/reverse-relay/usage.ndjson",
+            ),
         ]);
         assert!(load(&pairs).is_err());
         pairs.extend([
@@ -662,6 +727,10 @@ mod tests {
         pairs.extend([
             ("RELAY_GPU_CLIENT_ID", "reverse-relay"),
             ("RELAY_GPU_CLIENT_SECRET", "secret"),
+            (
+                "RELAY_GPU_USAGE_SPOOL",
+                "/var/lib/reverse-relay/usage.ndjson",
+            ),
             ("RELAY_INVENTORY_URL", "http://127.0.0.1:9001"),
             ("RELAY_INVENTORY_SECRET", "secret"),
             ("RELAY_INVENTORY_RELAY_ID", "relay-eu-1"),
@@ -670,6 +739,10 @@ mod tests {
         let gpu = cfg.gpu.unwrap();
         assert_eq!(gpu.max_per_user, 2);
         assert_eq!(gpu.max_queue, 64);
+        assert_eq!(
+            gpu.usage_spool,
+            std::path::PathBuf::from("/var/lib/reverse-relay/usage.ndjson")
+        );
         assert_eq!(cfg.gpu_scope, "gpu:serve");
         assert!(
             load(&[
@@ -685,6 +758,56 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn gpu_sharing_requires_a_durable_usage_spool() {
+        let mut pairs = BASE.to_vec();
+        pairs.extend([
+            ("RELAY_GPU_CLIENT_ID", "reverse-relay"),
+            ("RELAY_GPU_CLIENT_SECRET", "secret"),
+            ("RELAY_INVENTORY_URL", "http://127.0.0.1:9001"),
+            ("RELAY_INVENTORY_SECRET", "secret"),
+            ("RELAY_INVENTORY_RELAY_ID", "relay-eu-1"),
+        ]);
+        assert!(load(&pairs).is_err(), "a spool path is required");
+        pairs.push(("RELAY_GPU_USAGE_SPOOL", "relative/usage.ndjson"));
+        assert!(load(&pairs).is_err(), "the spool path must be absolute");
+        pairs.pop();
+        pairs.push((
+            "RELAY_GPU_USAGE_SPOOL",
+            "/var/lib/reverse-relay/usage.ndjson",
+        ));
+        assert!(load(&pairs).is_ok());
+
+        let mut orphan = BASE.to_vec();
+        orphan.push((
+            "RELAY_GPU_USAGE_SPOOL",
+            "/var/lib/reverse-relay/usage.ndjson",
+        ));
+        assert!(load(&orphan).is_err(), "an orphan spool is refused");
+    }
+
+    #[test]
+    fn an_explicit_usage_url_overrides_the_derived_one() {
+        let mut pairs = BASE.to_vec();
+        pairs.extend(INVENTORY);
+        pairs.push((
+            "RELAY_USAGE_URL",
+            "https://raiversed.example.com/hooks/usage",
+        ));
+        let inventory = load(&pairs).unwrap().inventory.unwrap();
+        assert_eq!(
+            inventory.usage_url,
+            "https://raiversed.example.com/hooks/usage"
+        );
+    }
+
+    #[test]
+    fn an_orphan_usage_url_is_refused() {
+        let mut pairs = BASE.to_vec();
+        pairs.push(("RELAY_USAGE_URL", "https://raiversed.example.com/usage"));
+        assert!(load(&pairs).is_err());
     }
 
     #[test]

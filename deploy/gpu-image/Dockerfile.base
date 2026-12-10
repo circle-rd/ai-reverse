@@ -1,0 +1,17 @@
+# Runtime base for the GPU sandbox. It exists only to carry the few system
+# libraries the Python wheels need; the per-version sandbox image stays apt-free
+# so a package-index outage cannot block a release. Built independently and
+# pinned by the sandbox image digest at the node.
+#
+# The apt packages are deliberately unversioned: pinning them would break the
+# build as soon as the archive drops a version, and the archive snapshot that
+# would make it reproducible is exactly what a previous release failed on. The
+# base is therefore published as the versioned image
+# ghcr.io/circle-rd/jupyverse-base:26.04 and the sandbox builds consume it by
+# digest, so a release rebuild never resolves a mutable tag.
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+
+RUN apt-get -o Acquire::Retries=5 update --error-on=any \
+    && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+        libexpat1 libgomp1 \
+    && rm -rf /var/lib/apt/lists/*

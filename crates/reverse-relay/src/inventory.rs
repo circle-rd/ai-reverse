@@ -11,7 +11,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use http::{StatusCode, header};
 use reqwest::{Client, redirect};
-use reverse_core::inventory::{GpuSettings, InventoryAnswer, InventorySnapshot, ModelSettings};
+use reverse_core::inventory::{
+    GpuSettings, InventoryAnswer, InventorySnapshot, ModelSettings, RawGpuSettings,
+};
 use reverse_core::shutdown::triggered;
 use ring::hmac;
 use tokio::sync::watch;
@@ -91,7 +93,7 @@ impl Inventory {
 }
 
 /// `t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<body>">`.
-fn signature(key: &hmac::Key, timestamp: u64, body: &[u8]) -> String {
+pub(crate) fn signature(key: &hmac::Key, timestamp: u64, body: &[u8]) -> String {
     let mut signed = format!("{timestamp}.").into_bytes();
     signed.extend_from_slice(body);
     let mac = hmac::sign(key, &signed);
@@ -105,9 +107,9 @@ type ResolvedSettings = (BTreeMap<String, ModelSettings>, Option<Vec<GpuSettings
 /// Validates the answer and keys the settings by published name.
 ///
 /// One invalid model entry rejects the whole answer: the caller keeps what it had, because
-/// dropping a bad entry would silently serve that model unpriced. The GPU entries are checked
-/// separately: an invalid GPU entry is rejected and the previous pool prices are kept, but the
-/// model settings are still applied.
+/// dropping a bad entry would silently serve that model unpriced. The GPU entries are
+/// converted one by one: an invalid GPU entry is rejected and the previous prices are kept,
+/// but the model settings are still applied.
 fn settings_of(answer: &[u8]) -> Result<ResolvedSettings, InventoryError> {
     let answer: InventoryAnswer =
         serde_json::from_slice(answer).map_err(|e| InventoryError::Answer(e.to_string()))?;
@@ -129,7 +131,7 @@ fn settings_of(answer: &[u8]) -> Result<ResolvedSettings, InventoryError> {
     }
     let gpu_settings = match answer.gpu_settings {
         None => None,
-        Some(entries) => match validate_gpu_settings(&entries) {
+        Some(entries) => match convert_gpu_settings(entries) {
             Ok(valid) => Some(valid),
             Err(error) => {
                 tracing::warn!(%error, "inventory.gpu_settings_rejected");
@@ -140,24 +142,36 @@ fn settings_of(answer: &[u8]) -> Result<ResolvedSettings, InventoryError> {
     Ok((settings, gpu_settings))
 }
 
-/// Rejects duplicate teams, invalid slugs and a zero device cap.
-fn validate_gpu_settings(entries: &[GpuSettings]) -> Result<Vec<GpuSettings>, InventoryError> {
+/// Converts every entry on its own, so one malformed entry only drops the GPU settings.
+fn convert_gpu_settings(entries: Vec<RawGpuSettings>) -> Result<Vec<GpuSettings>, InventoryError> {
     if entries.len() > MAX_SETTINGS {
         return Err(InventoryError::Answer("too many GPU settings".to_owned()));
     }
+    let mut converted = Vec::with_capacity(entries.len());
+    for entry in entries {
+        converted
+            .push(GpuSettings::try_from(entry).map_err(|e| InventoryError::Answer(e.to_string()))?);
+    }
+    validate_gpu_settings(&converted)
+}
+
+/// Rejects duplicate URIs, invalid URIs and a zero device cap.
+fn validate_gpu_settings(entries: &[GpuSettings]) -> Result<Vec<GpuSettings>, InventoryError> {
     let mut seen = std::collections::BTreeSet::new();
     for entry in entries {
-        if !reverse_core::wire::valid_pool_slug(&entry.team_slug) {
-            return Err(InventoryError::Answer("invalid GPU pool slug".to_owned()));
+        if !reverse_core::wire::valid_gpu_resource_uri(&entry.resource_uri) {
+            return Err(InventoryError::Answer(
+                "invalid GPU resource URI".to_owned(),
+            ));
         }
         if entry.max_gpus == 0 {
             return Err(InventoryError::Answer(
-                "a GPU pool may not have 0 GPUs".to_owned(),
+                "a GPU resource may not have 0 GPUs".to_owned(),
             ));
         }
-        if !seen.insert(entry.team_slug.as_str()) {
+        if !seen.insert(entry.resource_uri.as_str()) {
             return Err(InventoryError::Answer(
-                "a GPU pool appears twice".to_owned(),
+                "a GPU resource appears twice".to_owned(),
             ));
         }
     }
@@ -238,7 +252,7 @@ pub async fn run(
                 if let (Some(gpu), Some(entries)) = (&gpu, &gpu_settings)
                     && gpu.set_settings(entries)
                 {
-                    tracing::info!(pools = entries.len(), "inventory.gpu_settings_changed");
+                    tracing::info!(resources = entries.len(), "inventory.gpu_settings_changed");
                 }
             }
             Err(error) => tracing::warn!(%error, "inventory.push_failed"),
@@ -293,11 +307,11 @@ mod tests {
 
     #[test]
     fn gpu_settings_are_validated_separately_from_model_settings() {
-        let answer = br#"{"settings":[{"model":"u-a/m","maxSlots":2}],"gpuSettings":[{"teamSlug":"team-a","priceUsdPerGpuHour":"0.50"}]}"#;
+        let answer = br#"{"settings":[{"model":"u-a/m","maxSlots":2}],"gpuSettings":[{"resourceUri":"gpu://u-a/rig","priceUsdPerGpuHour":"0.50"}]}"#;
         let (settings, gpu) = settings_of(answer).unwrap();
         assert_eq!(settings.len(), 1);
         let gpu = gpu.expect("gpu settings present");
-        assert_eq!(gpu[0].team_slug, "team-a");
+        assert_eq!(gpu[0].resource_uri, "gpu://u-a/rig");
         assert_eq!(gpu[0].max_gpus, 8, "maxGpus defaults to 8");
         assert_eq!(gpu[0].price_usd_per_gpu_hour.as_str(), "0.50");
     }
@@ -305,9 +319,12 @@ mod tests {
     #[test]
     fn an_invalid_gpu_entry_keeps_model_settings_but_drops_gpu_settings() {
         for bad in [
-            r#"{"settings":[{"model":"u-a/m","maxSlots":2}],"gpuSettings":[{"teamSlug":"team-a","priceUsdPerGpuHour":"0.5","maxGpus":0}]}"#,
-            r#"{"settings":[{"model":"u-a/m","maxSlots":2}],"gpuSettings":[{"teamSlug":"Not A Slug","priceUsdPerGpuHour":"0.5"}]}"#,
-            r#"{"settings":[{"model":"u-a/m","maxSlots":2}],"gpuSettings":[{"teamSlug":"a","priceUsdPerGpuHour":"0.5"},{"teamSlug":"a","priceUsdPerGpuHour":"0.5"}]}"#,
+            r#"{"settings":[{"model":"u-a/m","maxSlots":2}],"gpuSettings":[{"resourceUri":"gpu://u-a/rig","priceUsdPerGpuHour":"0.5","maxGpus":0}]}"#,
+            r#"{"settings":[{"model":"u-a/m","maxSlots":2}],"gpuSettings":[{"resourceUri":"Team-A","priceUsdPerGpuHour":"0.5"}]}"#,
+            r#"{"settings":[{"model":"u-a/m","maxSlots":2}],"gpuSettings":[{"resourceUri":"gpu://u-a/rig","priceUsdPerGpuHour":"0.5"},{"resourceUri":"gpu://u-a/rig","priceUsdPerGpuHour":"0.5"}]}"#,
+            r#"{"settings":[{"model":"u-a/m","maxSlots":2}],"gpuSettings":[{"resourceUri":"gpu://u-a/rig","priceUsdPerGpuHour":"-1"}]}"#,
+            r#"{"settings":[{"model":"u-a/m","maxSlots":2}],"gpuSettings":[{"resourceUri":"gpu://u-a/rig","priceUsdPerGpuHour":0.5}]}"#,
+            r#"{"settings":[{"model":"u-a/m","maxSlots":2}],"gpuSettings":[{"teamSlug":"team-a","priceUsdPerGpuHour":"0.5"}]}"#,
         ] {
             let (settings, gpu) = settings_of(bad.as_bytes()).unwrap();
             assert_eq!(settings.len(), 1, "model settings must still apply");

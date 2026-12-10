@@ -1,4 +1,4 @@
-//! A GPU node's tunnel: fetch its pool description, attach, register.
+//! A GPU node's tunnel: fetch its description, declare its resource, register.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +10,9 @@ use hyper::upgrade::Upgraded;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use reverse_core::body::{ProxyBody, empty};
 use reverse_core::shutdown::triggered;
-use reverse_core::wire::{GPU_INFO_PATH, GpuInfo, TUNNEL_AUTHORITY, valid_pool_slug};
+use reverse_core::wire::{
+    GPU_INFO_PATH, GpuInfo, PythonVersion, TUNNEL_AUTHORITY, valid_resource_name,
+};
 
 use crate::auth::Identity;
 use crate::error::TunnelError;
@@ -47,31 +49,32 @@ pub async fn run(
         result = &mut connection => return result.map_err(TunnelError::Connection),
     };
     validate_info(&info)?;
-    if let Err(error) = runtime.machine.attach(&identity.sub, &info.team_slug).await {
-        tracing::warn!(user = %identity.account, team = %info.team_slug, %error, "gpu.attach_refused");
-        return Err(TunnelError::Gpu(
-            "the node owner is not a member of the team".to_owned(),
-        ));
-    }
-    if let Err(error) = runtime.machine.sync_pool(&info.team_slug).await {
-        tracing::warn!(team = %info.team_slug, %error, "gpu.pool_sync_failed");
-        return Err(TunnelError::Gpu(
-            "the pool could not be declared".to_owned(),
-        ));
-    }
+    let declaration = match runtime
+        .machine
+        .attach(&identity.sub, &info.resource_name)
+        .await
+    {
+        Ok(declaration) => declaration,
+        Err(error) => {
+            tracing::warn!(user = %identity.account, resource = %info.resource_name, %error, "gpu.attach_refused");
+            return Err(TunnelError::Gpu(
+                "the resource could not be declared".to_owned(),
+            ));
+        }
+    };
+    let resource_uri = declaration.resource_uri;
 
     let node_id = identity.node_id();
     let lease = runtime.registry.attach(
-        info.team_slug.clone(),
+        &info,
+        resource_uri.clone(),
         node_id.clone(),
         identity.sub.clone(),
-        info.gpus.clone(),
-        info.max_jobs,
         sender,
     );
     tracing::info!(
         user = %identity.account,
-        team = %info.team_slug,
+        resource = %resource_uri,
         node_id = %node_id,
         gpus = info.gpus.len(),
         "gpu.node_registered"
@@ -94,11 +97,11 @@ async fn fetch_info(
         .body(empty())?;
     let response = tokio::time::timeout(INFO_TIMEOUT, sender.clone().send_request(request))
         .await
-        .map_err(|_| TunnelError::Gpu("the node did not answer the pool probe".to_owned()))?
+        .map_err(|_| TunnelError::Gpu("the node did not answer the node probe".to_owned()))?
         .map_err(TunnelError::Handshake)?;
     if response.status() != StatusCode::OK {
         return Err(TunnelError::Gpu(format!(
-            "the node answered the pool probe with {}",
+            "the node answered the node probe with {}",
             response.status()
         )));
     }
@@ -107,22 +110,32 @@ async fn fetch_info(
         Limited::new(response.into_body(), MAX_INFO_BYTES).collect(),
     )
     .await
-    .map_err(|_| TunnelError::Gpu("the node did not finish the pool probe".to_owned()))?
-    .map_err(|_| TunnelError::Gpu("the pool probe body is unreadable or too large".to_owned()))?
+    .map_err(|_| TunnelError::Gpu("the node did not finish the node probe".to_owned()))?
+    .map_err(|_| TunnelError::Gpu("the node probe body is unreadable or too large".to_owned()))?
     .to_bytes();
     serde_json::from_slice(&body)
-        .map_err(|_| TunnelError::Gpu("the pool probe is not valid JSON".to_owned()))
+        .map_err(|_| TunnelError::Gpu("the node probe is not valid JSON".to_owned()))
 }
 
 fn validate_info(info: &GpuInfo) -> Result<(), TunnelError> {
-    if !valid_pool_slug(&info.team_slug) {
-        return Err(TunnelError::Gpu("invalid team slug".to_owned()));
+    if !valid_resource_name(&info.resource_name) {
+        return Err(TunnelError::Gpu("invalid resource name".to_owned()));
     }
     if info.gpus.is_empty() || info.gpus.len() > MAX_GPUS_PER_NODE {
         return Err(TunnelError::Gpu("invalid GPU list".to_owned()));
     }
     if info.max_jobs == 0 || info.max_jobs > MAX_JOBS_PER_NODE {
         return Err(TunnelError::Gpu("invalid max jobs".to_owned()));
+    }
+    if info.python_versions.is_empty() || info.python_versions.len() > PythonVersion::ALL.len() {
+        return Err(TunnelError::Gpu("invalid Python runtime list".to_owned()));
+    }
+    let mut seen = Vec::new();
+    for version in &info.python_versions {
+        if seen.contains(version) {
+            return Err(TunnelError::Gpu("duplicate Python runtime".to_owned()));
+        }
+        seen.push(*version);
     }
     let mut seen = Vec::new();
     for gpu in &info.gpus {
@@ -141,21 +154,22 @@ mod tests {
 
     fn info() -> GpuInfo {
         GpuInfo {
-            team_slug: "team-a".to_owned(),
+            resource_name: "rig-a".to_owned(),
             gpus: vec![GpuDevice {
                 index: 0,
                 name: "GPU".to_owned(),
                 vram_mb: 1024,
             }],
             max_jobs: 2,
+            python_versions: vec![PythonVersion::Py314],
         }
     }
 
     #[test]
-    fn a_pool_probe_is_validated_before_use() {
+    fn a_gpu_info_is_validated_before_use() {
         assert!(validate_info(&info()).is_ok());
         let mut bad = info();
-        bad.team_slug = "Team-a".to_owned();
+        bad.resource_name = "Rig-a".to_owned();
         assert!(validate_info(&bad).is_err());
         let mut bad = info();
         bad.gpus.clear();
@@ -165,6 +179,12 @@ mod tests {
         assert!(validate_info(&bad).is_err());
         let mut bad = info();
         bad.max_jobs = 0;
+        assert!(validate_info(&bad).is_err());
+        let mut bad = info();
+        bad.python_versions.clear();
+        assert!(validate_info(&bad).is_err());
+        let mut bad = info();
+        bad.python_versions.push(PythonVersion::Py314);
         assert!(validate_info(&bad).is_err());
     }
 }

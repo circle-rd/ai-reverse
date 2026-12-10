@@ -5,6 +5,53 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** GPU resources are no longer tied to teams. `gpu://<team-slug>`
+  is gone; a node is a resource `gpu://u-<user>/<name>` where the name comes
+  from `GPU_NAME` (or `<hostname>-<random>` by default). `GPU_TEAM` is removed
+  from `reverse-gpu`; `deploy-gpu.sh` takes `--name` instead of `--team`.
+  Sharing is handled by grants on the resource in auth-service, exactly like
+  models; pricing and the device cap are per resource.
+- Relay: the job API is now `POST /gpu/v1/jobs` with the resource in the body
+  (`resource`, plus optional `context`: `mine` (default), `worldwide` or
+  `org:<id>`). `gpu://auto` ranks every online resource the caller is allowed to
+  use that can serve the job — cheapest first, then least loaded — and falls back
+  to the next one when the first fills up; a resource whose owner allows fewer
+  devices than the job asks is not ranked. No accessible resource at all answers
+  `403 no_accessible_gpu`, a resource list whose decisions all deny the job
+  answers `403 denied`, a resource that could not be checked answers
+  `502 authorization_unavailable` and no capacity answers `503 gpu_unavailable`.
+  Explicit resources answer as before. `GpuApiState`/errors: `pool_busy` → `resource_busy`,
+  `pool_unavailable` → `resource_unavailable`, `gpus_exceed_pool_limit` →
+  `gpus_exceed_resource_limit`.
+- Relay: the provider usage record is no longer posted to auth-service. A job
+  that accrued a cost now emits a signed usage event to raiversed
+  (`POST <usage URL>`; the inventory URL with its last path segment replaced by
+  `usage`, or `RELAY_USAGE_URL`) carrying `leaseId`, `resourceUri`, `nodeId`,
+  `gpus`, `startedAtMs`, `endedAtMs`, `billedSeconds` and `costUsd`; the event
+  reports the window of the final debit. A job that accrued no cost emits no
+  event, so a free job never enters the provider usage ledger. Delivery is
+  retried and spooled to `RELAY_GPU_USAGE_SPOOL`, which is now required (an
+  absolute path in a durable volume, 1 MiB cap) when GPU sharing is enabled.
+  Wallet debit amounts are unchanged; debits now carry
+  `metadata {kind, resource, gpuSeconds, gpus}`.
+- The inventory answer carries per-resource settings (`gpuSettings[].resourceUri`)
+  and nodes report `resourceName`/`resourceUri`; settings are keyed and validated
+  per resource.
+- auth-service is not required for GPU metering; it only authorizes the resource
+  URI and debits the wallet as before.
+- `reverse-gpu`: a generated node name is now kept next to the credential, so a
+  restart keeps the same `gpu://u-<user>/<name>` resource instead of publishing
+  a new one; the name is still overridable with `GPU_NAME`.
+- Relay: a node built before resources replaced teams still attaches — its
+  `teamSlug` becomes its resource name — and the alias is removed once no such
+  node is deployed.
+- CI no longer publishes `jupyverse-base` from a pull request: the base job only
+  validates the recipe, the sandbox jobs build on the published base by digest,
+  and the release and nightly builds consume the base they just pushed by
+  digest.
+
 ### Fixed
 
 - `reverse-gpu`: a job killed by its timeout no longer leaves the sandbox
@@ -48,6 +95,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Relay: a job whose wallet debit keeps failing (three consecutive ticks) is
   cancelled and its GPUs released, instead of running on unpaid; a single
   transient failure no longer stops a job.
+- Relay: the usage event now reports the window the final debit charged, the
+  spool no longer holds its lock across HTTP retries, runs its filesystem work
+  off the async workers, counts the newline against its 1 MiB cap, keeps the
+  events appended during a flush and bounds the flush that runs at shutdown.
+- Relay: an invalid `gpuSettings` entry (a legacy `teamSlug`, a missing
+  `resourceUri`, a price that is not a plain decimal) drops only the GPU
+  settings instead of rejecting the whole inventory answer; an attach that
+  answers with another resource's URI and an accessible-resource list holding an
+  invalid URI are refused instead of being accepted or silently filtered.
+- `reverse-gpu`: a failure to draw random bytes for the node name is a startup
+  error instead of a name made of zeros.
 
 ## [0.4.0] - 2026-12-07
 

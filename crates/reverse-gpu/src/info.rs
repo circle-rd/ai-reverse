@@ -1,10 +1,10 @@
-//! What this node offers its pool, read once at startup.
+//! What this node offers its resource, read once at startup.
 
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use reverse_core::wire::{GpuDevice, GpuInfo, HardwareInfo, HardwareKind};
+use reverse_core::wire::{GpuDevice, GpuInfo, HardwareInfo, HardwareKind, PythonVersion};
 use thiserror::Error;
 
 const SMI_TIMEOUT: Duration = Duration::from_secs(5);
@@ -27,13 +27,18 @@ pub enum GpuInfoError {
     Probe(String),
 }
 
-/// Builds the pool description for the configured devices.
+/// Builds the resource description for the configured devices.
 ///
 /// `nvidia-smi` is the only source that preserves the real device index. On GB10
 /// (DGX Spark) the driver reports memory as `[N/A]`; there, and only there, the
 /// node falls back to the unified-memory share per configured index. A failing
 /// or absent driver is an error, never a silent fallback.
-pub async fn probe(team: &str, max_jobs: u32, allowed: &[u32]) -> Result<GpuInfo, GpuInfoError> {
+pub async fn probe(
+    resource_name: &str,
+    max_jobs: u32,
+    allowed: &[u32],
+    python_versions: &[PythonVersion],
+) -> Result<GpuInfo, GpuInfoError> {
     // Synchronous filesystem reads stay off the async runtime.
     let detected = tokio::task::spawn_blocking(|| reverse_agent::hardware::detect(Path::new("/")))
         .await
@@ -44,9 +49,10 @@ pub async fn probe(team: &str, max_jobs: u32, allowed: &[u32]) -> Result<GpuInfo
         return Err(GpuInfoError::NoGpu);
     }
     Ok(GpuInfo {
-        team_slug: team.to_owned(),
+        resource_name: resource_name.to_owned(),
         gpus: devices,
         max_jobs,
+        python_versions: python_versions.to_vec(),
     })
 }
 

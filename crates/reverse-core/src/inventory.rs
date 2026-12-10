@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::status::AgentStatus;
-use crate::wire::{GpuDevice, HardwareInfo, ModelTag};
+use crate::wire::{GpuDevice, HardwareInfo, ModelTag, PythonVersion, default_python_versions};
 
 /// Most parallel requests an owner may allow on one model.
 pub const MAX_SLOTS_LIMIT: u32 = 100_000;
@@ -23,6 +23,9 @@ pub enum SettingsError {
     /// The slot limit is zero or above [`MAX_SLOTS_LIMIT`].
     #[error("max slots must be between 1 and {MAX_SLOTS_LIMIT}")]
     Slots,
+    /// A GPU settings entry does not carry the fields a resource setting requires.
+    #[error("a GPU settings entry is not a resource setting")]
+    GpuEntry,
 }
 
 /// US dollars, as the plain decimal string the owner typed.
@@ -130,27 +133,56 @@ pub struct ModelSettingsEntry {
 /// The receiver's answer to a push: the settings of every model of the snapshot that has any.
 ///
 /// Authoritative: a model absent from `settings` has none (unpriced, unlimited).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InventoryAnswer {
     /// The settings to apply.
     pub settings: Vec<ModelSettingsEntry>,
-    /// The GPU pool prices, one per team; absent means the GPU settings stay untouched.
+    /// The GPU resource settings, unconverted; absent means the GPU settings stay untouched.
     #[serde(default)]
-    pub gpu_settings: Option<Vec<GpuSettings>>,
+    pub gpu_settings: Option<Vec<RawGpuSettings>>,
 }
 
-/// What a team charges for its pool.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One `gpuSettings` entry exactly as the receiver sent it.
+///
+/// Kept untyped so a malformed entry — a legacy `teamSlug` entry, a missing `resourceUri`,
+/// a price that is not a plain decimal — drops the GPU settings instead of rejecting the
+/// whole answer and with it the model settings.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(transparent)]
+pub struct RawGpuSettings(serde_json::Value);
+
+/// What a resource owner charges for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GpuSettings {
-    /// Team slug; the pool is `gpu://<team-slug>`.
-    pub team_slug: String,
+    /// `gpu://u-<user>/<name>` this price applies to.
+    pub resource_uri: String,
     /// Dollars per GPU-hour, as the owner typed it.
     pub price_usd_per_gpu_hour: Price,
-    /// Devices one job may request from this pool.
-    #[serde(default = "default_max_gpus")]
+    /// Devices one job may request from this resource.
     pub max_gpus: u32,
+}
+
+impl TryFrom<RawGpuSettings> for GpuSettings {
+    type Error = SettingsError;
+
+    fn try_from(raw: RawGpuSettings) -> Result<Self, Self::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Entry {
+            resource_uri: String,
+            price_usd_per_gpu_hour: String,
+            #[serde(default = "default_max_gpus")]
+            max_gpus: u32,
+        }
+        let entry: Entry = serde_json::from_value(raw.0).map_err(|_| SettingsError::GpuEntry)?;
+        Ok(Self {
+            resource_uri: entry.resource_uri,
+            price_usd_per_gpu_hour: Price::parse(&entry.price_usd_per_gpu_hour)?,
+            max_gpus: entry.max_gpus,
+        })
+    }
 }
 
 fn default_max_gpus() -> u32 {
@@ -177,12 +209,17 @@ pub struct InventoryGpuNode {
     pub node_id: String,
     /// Owner of the device-flow credential.
     pub owner_sub: String,
-    /// Team whose pool it joined.
-    pub team_slug: String,
+    /// Node name chosen at enrolment.
+    pub resource_name: String,
+    /// The `gpu://u-<user>/<name>` resource the node serves.
+    pub resource_uri: String,
     /// Devices it offers.
     pub gpus: Vec<GpuDevice>,
     /// Concurrent jobs it accepts.
     pub max_jobs: u32,
+    /// Python runtimes it offers.
+    #[serde(default = "default_python_versions")]
+    pub python_versions: Vec<PythonVersion>,
     /// Leases it is running now.
     pub leases: Vec<InventoryGpuLease>,
 }
@@ -265,15 +302,43 @@ mod tests {
 
     #[test]
     fn gpu_settings_default_max_gpus_and_round_trip_in_camel_case() {
-        let json =
-            r#"{"settings":[],"gpuSettings":[{"teamSlug":"team-a","priceUsdPerGpuHour":"0.50"}]}"#;
+        let json = r#"{"settings":[],"gpuSettings":[{"resourceUri":"gpu://u-a/rig","priceUsdPerGpuHour":"0.50"}]}"#;
         let answer: InventoryAnswer = serde_json::from_str(json).unwrap();
-        let gpu = &answer.gpu_settings.as_ref().unwrap()[0];
+        let mut entries = answer.gpu_settings.expect("gpu settings");
+        let gpu = GpuSettings::try_from(entries.remove(0)).expect("converted");
         assert_eq!(gpu.max_gpus, 8);
-        let out = serde_json::to_string(answer.gpu_settings.as_ref().unwrap()).unwrap();
+        let out = serde_json::to_string(&gpu).unwrap();
         assert!(out.contains("\"maxGpus\":8"));
-        assert!(out.contains("\"teamSlug\":\"team-a\""));
+        assert!(out.contains("\"resourceUri\":\"gpu://u-a/rig\""));
         assert!(out.contains("\"priceUsdPerGpuHour\":\"0.50\""));
+    }
+
+    #[test]
+    fn a_malformed_gpu_entry_fails_conversion_not_the_answer() {
+        for bad in [
+            r#"{"teamSlug":"team-a","priceUsdPerGpuHour":"0.5"}"#,
+            r#"{"priceUsdPerGpuHour":"0.5"}"#,
+            r#"{"resourceUri":"gpu://u-a/rig","priceUsdPerGpuHour":0.5}"#,
+        ] {
+            let answer: InventoryAnswer =
+                serde_json::from_str(&format!(r#"{{"settings":[],"gpuSettings":[{bad}]}}"#))
+                    .expect("the answer still parses");
+            let mut entries = answer.gpu_settings.expect("gpu settings");
+            assert_eq!(
+                GpuSettings::try_from(entries.remove(0)),
+                Err(SettingsError::GpuEntry),
+                "{bad}"
+            );
+        }
+        let answer: InventoryAnswer = serde_json::from_str(
+            r#"{"settings":[],"gpuSettings":[{"resourceUri":"gpu://u-a/rig","priceUsdPerGpuHour":"-1"}]}"#,
+        )
+        .expect("the answer still parses");
+        let mut entries = answer.gpu_settings.expect("gpu settings");
+        assert!(matches!(
+            GpuSettings::try_from(entries.remove(0)),
+            Err(SettingsError::Price(_))
+        ));
     }
 
     #[test]
@@ -303,13 +368,15 @@ mod tests {
             gpu_nodes: vec![InventoryGpuNode {
                 node_id: "node-1".to_owned(),
                 owner_sub: "owner".to_owned(),
-                team_slug: "team-a".to_owned(),
+                resource_name: "rig-a".to_owned(),
+                resource_uri: "gpu://u-a/rig-a".to_owned(),
                 gpus: vec![GpuDevice {
                     index: 0,
                     name: "GPU".to_owned(),
                     vram_mb: 24_576,
                 }],
                 max_jobs: 2,
+                python_versions: vec![PythonVersion::Py314],
                 leases: vec![InventoryGpuLease {
                     lease_id: "lease-1".to_owned(),
                     owner_sub: "consumer".to_owned(),
@@ -321,9 +388,16 @@ mod tests {
         assert!(out.contains("\"gpuNodes\""));
         assert!(out.contains("\"maxJobs\":2"));
         assert!(out.contains("\"leaseId\":\"lease-1\""));
-        assert!(out.contains("\"teamSlug\":\"team-a\""));
+        assert!(out.contains("\"resourceUri\":\"gpu://u-a/rig-a\""));
         let decoded: InventorySnapshot = serde_json::from_str(&out).unwrap();
         assert_eq!(decoded, snapshot);
+    }
+
+    #[test]
+    fn an_old_relay_node_defaults_to_python_312() {
+        let json = r#"{"nodeId":"node-1","ownerSub":"owner","resourceName":"rig-a","resourceUri":"gpu://u-a/rig-a","gpus":[],"maxJobs":1,"leases":[]}"#;
+        let node: InventoryGpuNode = serde_json::from_str(json).unwrap();
+        assert_eq!(node.python_versions, vec![PythonVersion::Py312]);
     }
 
     #[test]

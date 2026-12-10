@@ -4,6 +4,7 @@
 //! starts the pinned image with no network, no host mount and no capability,
 //! forwards the job on stdin and relays the image's NDJSON events.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::process::Stdio;
@@ -11,7 +12,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use reverse_core::wire::{GPU_MAX_FRAME_BYTES, GpuEvent};
+use reverse_core::wire::{GPU_MAX_FRAME_BYTES, GpuEvent, PythonVersion};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch};
 
@@ -59,7 +60,7 @@ impl JobRuntime for FakeRuntime {
 /// Runs the pinned image with `podman run`, rootless, without network or host mounts.
 #[derive(Debug, Clone)]
 pub struct PodmanRuntime {
-    image: String,
+    images: BTreeMap<PythonVersion, String>,
     memory_mb: u64,
     cpus: u32,
     pids: u64,
@@ -67,11 +68,17 @@ pub struct PodmanRuntime {
 }
 
 impl PodmanRuntime {
-    /// Builds the runtime for a pinned image and its resource ceilings.
+    /// Builds the runtime for the pinned images and its resource ceilings.
     #[must_use]
-    pub fn new(image: String, memory_mb: u64, cpus: u32, pids: u64, tmpfs_mb: u64) -> Self {
+    pub fn new(
+        images: BTreeMap<PythonVersion, String>,
+        memory_mb: u64,
+        cpus: u32,
+        pids: u64,
+        tmpfs_mb: u64,
+    ) -> Self {
         Self {
-            image,
+            images,
             memory_mb,
             cpus,
             pids,
@@ -80,12 +87,18 @@ impl PodmanRuntime {
     }
 
     /// The exact `podman run` argv, kept pure for inspection and tests.
-    #[must_use]
-    pub fn args(&self, spec: &JobSpec) -> Vec<String> {
+    pub fn args(&self, spec: &JobSpec) -> Result<Vec<String>, RuntimeError> {
+        let image = self.images.get(&spec.python_version).ok_or_else(|| {
+            RuntimeError::Spawn(format!(
+                "no sandbox image is configured for Python {}",
+                spec.python_version
+            ))
+        })?;
         let mut args = vec![
             "run".to_owned(),
             "--rm".to_owned(),
             "--interactive".to_owned(),
+            "--pull=never".to_owned(),
             format!("--name=reverse-gpu-{}", spec.lease_id),
             "--security-opt=no-new-privileges".to_owned(),
             "--cap-drop=ALL".to_owned(),
@@ -95,7 +108,7 @@ impl PodmanRuntime {
             format!("--memory={}m", self.memory_mb),
             format!("--cpus={}", self.cpus),
             format!(
-                "--tmpfs={IMAGE_WORKDIR}:rw,nosuid,nodev,size={}m",
+                "--tmpfs={IMAGE_WORKDIR}:rw,nosuid,nodev,size={}m,mode=1777",
                 self.tmpfs_mb
             ),
             format!("--workdir={IMAGE_WORKDIR}"),
@@ -104,8 +117,8 @@ impl PodmanRuntime {
         for index in &spec.gpu_indexes {
             args.push(format!("--device=nvidia.com/gpu=gpu{index}"));
         }
-        args.push(self.image.clone());
-        args
+        args.push(image.clone());
+        Ok(args)
     }
 }
 
@@ -123,7 +136,10 @@ impl JobRuntime for PodmanRuntime {
         events: mpsc::Sender<GpuEvent>,
         mut cancel: watch::Receiver<bool>,
     ) -> Pin<Box<dyn Future<Output = Result<(), RuntimeError>> + Send>> {
-        let args = self.args(&spec);
+        let args = match self.args(&spec) {
+            Ok(args) => args,
+            Err(error) => return Box::pin(async move { Err(error) }),
+        };
         Box::pin(async move {
             let mut child = tokio::process::Command::new("podman")
                 .args(&args)
@@ -392,6 +408,7 @@ mod tests {
             lease_id: "lease-1".to_owned(),
             code: "return 1".to_owned(),
             args: b"[]".to_vec(),
+            python_version: PythonVersion::Py314,
             gpu_indexes: vec![0, 1],
             timeout: Duration::from_secs(30),
         }
@@ -399,10 +416,17 @@ mod tests {
 
     #[test]
     fn the_container_is_rootless_networkless_and_device_scoped() {
-        let runtime = PodmanRuntime::new("ghcr.io/x/y@sha256:abc".to_owned(), 8192, 4, 512, 4096);
-        let args = runtime.args(&spec());
+        let runtime = PodmanRuntime::new(
+            BTreeMap::from([(PythonVersion::Py314, "ghcr.io/x/y@sha256:abc".to_owned())]),
+            8192,
+            4,
+            512,
+            4096,
+        );
+        let args = runtime.args(&spec()).expect("args");
         for expected in [
             "--network=none",
+            "--pull=never",
             "--read-only",
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
@@ -411,7 +435,7 @@ mod tests {
             "--pids-limit=512",
             "--memory=8192m",
             "--cpus=4",
-            "--tmpfs=/work:rw,nosuid,nodev,size=4096m",
+            "--tmpfs=/work:rw,nosuid,nodev,size=4096m,mode=1777",
         ] {
             assert!(args.iter().any(|arg| arg == expected), "{expected}");
         }
@@ -421,6 +445,18 @@ mod tests {
             args.last().map(String::as_str),
             Some("ghcr.io/x/y@sha256:abc")
         );
+    }
+
+    #[test]
+    fn a_missing_runtime_image_is_an_error_not_a_fallback() {
+        let runtime = PodmanRuntime::new(
+            BTreeMap::from([(PythonVersion::Py312, "ghcr.io/x/y@sha256:abc".to_owned())]),
+            8192,
+            4,
+            512,
+            4096,
+        );
+        assert!(runtime.args(&spec()).is_err());
     }
 
     #[tokio::test]
