@@ -20,7 +20,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.9.18@sha256:5713fa8217f92b80223bc83aac7db36ec
 
 RUN mkdir -p /work && chown 10001:10001 /work
 
-COPY requirements/ /opt/requirements/
+COPY requirements/${PYTHON_VERSION}/ /opt/requirements/${PYTHON_VERSION}/
 
 RUN UV_CACHE_DIR=/tmp/uv-cache uv python install "${PYTHON_VERSION}" \
     && UV_CACHE_DIR=/tmp/uv-cache uv venv --python "${PYTHON_VERSION}" /opt/venv \

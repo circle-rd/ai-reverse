@@ -341,16 +341,17 @@ pub struct GpuDevice {
 pub const X_RAIVERSED_PYTHON: &str = "x-raiversed-python";
 
 /// Python runtimes a GPU node can offer.
+///
+/// The wire spelling lives in [`PythonVersion::as_str`] and [`FromStr`] only; serde goes
+/// through them so a new runtime is spelled once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub enum PythonVersion {
     /// CPython 3.12.
-    #[serde(rename = "3.12")]
     Py312,
     /// CPython 3.13.
-    #[serde(rename = "3.13")]
     Py313,
     /// CPython 3.14.
-    #[serde(rename = "3.14")]
     Py314,
 }
 
@@ -388,6 +389,21 @@ impl FromStr for PythonVersion {
     }
 }
 
+impl TryFrom<String> for PythonVersion {
+    type Error = String;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        raw.parse()
+            .map_err(|()| format!("{raw:?} is not a Python runtime this build knows"))
+    }
+}
+
+impl From<PythonVersion> for String {
+    fn from(version: PythonVersion) -> Self {
+        version.as_str().to_owned()
+    }
+}
+
 /// Legacy nodes and relays only ran Python 3.12.
 #[must_use]
 pub fn default_python_versions() -> Vec<PythonVersion> {
@@ -399,6 +415,11 @@ pub fn default_python_versions() -> Vec<PythonVersion> {
 #[serde(rename_all = "camelCase")]
 pub struct GpuInfo {
     /// Node name chosen at enrolment; the relay maps it to the resource URI.
+    ///
+    /// A node built before resources replaced teams answers with `teamSlug`: the alias keeps
+    /// such a node attachable, its team slug becoming its resource name. Remove the alias
+    /// once no deployed node predates the resource scheme.
+    #[serde(alias = "teamSlug")]
     pub resource_name: String,
     /// Devices this node offers.
     pub gpus: Vec<GpuDevice>,
@@ -1061,5 +1082,26 @@ mod tests {
         )
         .expect("legacy submission");
         assert_eq!(submission.python_version, None);
+    }
+
+    #[test]
+    fn the_python_wire_spelling_is_the_one_table() {
+        for version in PythonVersion::ALL {
+            let json = serde_json::to_string(&version).expect("json");
+            assert_eq!(json, format!("\"{}\"", version.as_str()));
+            assert_eq!(
+                serde_json::from_str::<PythonVersion>(&json).expect("runtime"),
+                version
+            );
+        }
+        assert!(serde_json::from_str::<PythonVersion>("\"3.11\"").is_err());
+    }
+
+    #[test]
+    fn a_node_built_before_resources_answers_with_its_team_slug() {
+        let info: GpuInfo = serde_json::from_str(r#"{"teamSlug":"team-a","gpus":[],"maxJobs":1}"#)
+            .expect("legacy info");
+        assert_eq!(info.resource_name, "team-a");
+        assert_eq!(info.python_versions, vec![PythonVersion::Py312]);
     }
 }

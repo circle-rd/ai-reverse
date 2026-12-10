@@ -105,25 +105,17 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
-    outputs:
-      tag: ${{ steps.image.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - id: image
-        run: echo "tag=ghcr.io/${{ github.repository_owner }}/jupyverse-base:ci-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+      # Read-only: a pull request validates the base it would publish, it never publishes.
       - uses: docker/build-push-action@v6
         with:
           context: deploy/gpu-image
           file: deploy/gpu-image/Dockerfile.base
-          push: true
-          tags: ${{ steps.image.outputs.tag }}
+          push: false
+          load: true
+          tags: jupyverse-base:26.04
           cache-from: type=gha,scope=gpu-base
           cache-to: type=gha,mode=max,scope=gpu-base
 
@@ -133,7 +125,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: read
     strategy:
       fail-fast: false
       matrix:
@@ -141,13 +132,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Sandbox must stay apt-free
-        run: "! grep -q 'apt-get' deploy/gpu-image/Dockerfile"
+        run: |
+          if grep -nE '(^|[[:space:]])apt(-get|-fast)?([[:space:]]|$)' deploy/gpu-image/Dockerfile; then
+            echo "the sandbox image must stay apt-free" >&2
+            exit 1
+          fi
       - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      # The base is built from this commit and loaded locally instead of pulled from the
+      # registry, so the sandbox under test is the one this change produces and nothing
+      # is published.
+      - uses: docker/build-push-action@v6
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          context: deploy/gpu-image
+          file: deploy/gpu-image/Dockerfile.base
+          push: false
+          load: true
+          tags: jupyverse-base:26.04
+          cache-from: type=gha,scope=gpu-base
       - uses: docker/build-push-action@v6
         with:
           context: deploy/gpu-image
@@ -156,7 +157,7 @@ jobs:
           load: true
           tags: jupyverse-gpu:ci-${{ matrix.python }}
           build-args: |
-            BASE_IMAGE=${{ needs.gpu-base.outputs.tag }}
+            BASE_IMAGE=jupyverse-base:26.04
             PYTHON_VERSION=${{ matrix.python }}
           cache-from: type=gha,scope=gpu-sandbox-${{ matrix.python }}
           cache-to: type=gha,mode=max,scope=gpu-sandbox-${{ matrix.python }}

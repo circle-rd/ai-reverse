@@ -105,6 +105,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -123,6 +125,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push Docker image
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: deploy/gpu-image
@@ -187,8 +190,9 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.tags.outputs.value }}
+          # The base is consumed by the digest this run pushed, not by the mutable tag.
           build-args: |
-            BASE_IMAGE=${{ env.REGISTRY }}/${{ github.repository_owner }}/jupyverse-base:26.04
+            BASE_IMAGE=${{ env.REGISTRY }}/${{ github.repository_owner }}/jupyverse-base@${{ needs.gpu-base.outputs.digest }}
             PYTHON_VERSION=${{ matrix.python }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}

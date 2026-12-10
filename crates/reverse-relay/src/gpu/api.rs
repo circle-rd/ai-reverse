@@ -18,9 +18,9 @@ use reverse_core::wire::{
 use tokio::sync::mpsc;
 
 use crate::auth::AuthState;
-use crate::gpu::authz::MachineClient;
+use crate::gpu::authz::{Decision, MachineClient};
 use crate::gpu::billing;
-use crate::gpu::registry::{AcquireError, GpuAsk, GpuLimits, GpuRegistry};
+use crate::gpu::registry::{AcquireError, GpuAsk, GpuLimits, GpuRegistry, GpuRoute};
 use crate::usage::UsageReporter;
 
 const MAX_GPUS_PER_JOB: u32 = 8;
@@ -127,55 +127,14 @@ async fn submit(request: Request<Incoming>, state: Arc<GpuApiState>) -> Response
             "gpus must be between 1 and 8",
         );
     }
-    let resource = match resolve_resource(&state, &token, &submission).await {
-        Ok(resource) => resource,
+    let candidates = match resolve_candidates(&state, &token, &submission).await {
+        Ok(candidates) => candidates,
         Err(response) => return response,
     };
-    if submission.gpus > state.registry.max_gpus(&resource) {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "gpus_exceed_resource_limit",
-            "the resource owner allows fewer GPUs per job",
-        );
-    }
     let timeout = submission
         .timeout_secs
         .unwrap_or(DEFAULT_TIMEOUT_SECS)
         .clamp(1, state.lease_cap.as_secs());
-
-    let decision = match state.machine.authorize(&token, &resource).await {
-        Ok(decision) => decision,
-        Err(error) => {
-            tracing::warn!(%error, resource = %resource, "gpu.authorize_failed");
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                "authorization_unavailable",
-                "the resource could not be checked",
-            );
-        }
-    };
-    if decision.decision != "allow" {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "denied",
-            "the resource denied the job",
-        );
-    }
-    let wallet = match state.machine.wallet(&consumer.sub).await {
-        Ok(wallet) => wallet,
-        Err(error) => {
-            tracing::warn!(%error, resource = %resource, "gpu.wallet_unavailable");
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                "wallet_unavailable",
-                "the wallet could not be checked",
-            );
-        }
-    };
-    if !wallet.can_spend {
-        return insufficient(&state, &wallet.balance);
-    }
-
     let Some(lease_id) = new_lease_id() else {
         return error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -183,33 +142,101 @@ async fn submit(request: Request<Incoming>, state: Arc<GpuApiState>) -> Response
             "internal error",
         );
     };
-    let route = match state
-        .registry
-        .acquire_with_python(
-            &resource,
-            GpuAsk {
-                gpus: submission.gpus,
-                python: submission.python_version,
-            },
-            &consumer.sub,
-            &lease_id,
-            state.limits,
-            state.queue_wait,
-        )
-        .await
-    {
-        Ok(route) => route,
-        Err(AcquireError::UnknownResource | AcquireError::Full) => return resource_unavailable(),
-        Err(AcquireError::PythonUnavailable) => {
-            return python_unavailable(&state, &resource);
+    let ask = GpuAsk {
+        gpus: submission.gpus,
+        python: submission.python_version,
+    };
+    // An auto job falls back to the next candidate when the resource it ranked first filled
+    // up in between; an explicit resource keeps its own answers.
+    let mut granted: Option<(String, Decision, GpuRoute)> = None;
+    let mut python_missing: Option<String> = None;
+    let mut wallet_checked = false;
+    for (index, resource) in candidates.resources.iter().enumerate() {
+        if submission.gpus > state.registry.max_gpus(resource) {
+            if !candidates.auto {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "gpus_exceed_resource_limit",
+                    "the resource owner allows fewer GPUs per job",
+                );
+            }
+            continue;
         }
-        Err(AcquireError::QueueFull | AcquireError::PerUserLimit | AcquireError::TooManyGpus) => {
-            return error_response(
-                StatusCode::TOO_MANY_REQUESTS,
-                "resource_busy",
-                "the resource has no capacity for this caller now",
-            );
+        let decision = match state.machine.authorize(&token, resource).await {
+            Ok(decision) => decision,
+            Err(error) => {
+                tracing::warn!(%error, resource = %resource, "gpu.authorize_failed");
+                if !candidates.auto {
+                    return error_response(
+                        StatusCode::BAD_GATEWAY,
+                        "authorization_unavailable",
+                        "the resource could not be checked",
+                    );
+                }
+                continue;
+            }
+        };
+        if decision.decision != "allow" {
+            if !candidates.auto {
+                return error_response(
+                    StatusCode::FORBIDDEN,
+                    "denied",
+                    "the resource denied the job",
+                );
+            }
+            continue;
         }
+        if !wallet_checked {
+            let wallet = match state.machine.wallet(&consumer.sub).await {
+                Ok(wallet) => wallet,
+                Err(error) => {
+                    tracing::warn!(%error, resource = %resource, "gpu.wallet_unavailable");
+                    return error_response(
+                        StatusCode::BAD_GATEWAY,
+                        "wallet_unavailable",
+                        "the wallet could not be checked",
+                    );
+                }
+            };
+            if !wallet.can_spend {
+                return insufficient(&state, &wallet.balance);
+            }
+            wallet_checked = true;
+        }
+        // Only the best candidate waits for capacity; a later one is a fallback.
+        let wait = if index == 0 {
+            state.queue_wait
+        } else {
+            Duration::ZERO
+        };
+        match state
+            .registry
+            .acquire_with_python(resource, ask, &consumer.sub, &lease_id, state.limits, wait)
+            .await
+        {
+            Ok(route) => {
+                granted = Some((resource.clone(), decision, route));
+                break;
+            }
+            Err(AcquireError::PythonUnavailable) => python_missing = Some(resource.clone()),
+            Err(AcquireError::UnknownResource | AcquireError::Full) => {}
+            Err(
+                AcquireError::QueueFull | AcquireError::PerUserLimit | AcquireError::TooManyGpus,
+            ) => {
+                return error_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "resource_busy",
+                    "the resource has no capacity for this caller now",
+                );
+            }
+        }
+    }
+    let Some((resource, decision, route)) = granted else {
+        return match (candidates.auto, python_missing) {
+            (false, Some(resource)) => python_unavailable(&state, &resource),
+            (false, None) => resource_unavailable(),
+            (true, _) => gpu_unavailable(),
+        };
     };
     let mut sender = route.sender.clone();
     let job = GpuJobRequest {
@@ -389,16 +416,26 @@ fn context_pool(context: Option<&str>) -> Result<Option<&str>, ()> {
     }
 }
 
-/// Picks the concrete resource for a job: explicit URI as-is, or the cheapest
-/// accessible online resource for `gpu://auto`.
-async fn resolve_resource(
+/// The resources a job may run on, best first.
+struct Candidates {
+    resources: Vec<String>,
+    /// Whether the caller asked for `gpu://auto`, so a filled resource falls back.
+    auto: bool,
+}
+
+/// Picks the resources for a job: the explicit URI as-is, or every accessible online resource
+/// that can serve it, cheapest first.
+async fn resolve_candidates(
     state: &GpuApiState,
     token: &str,
     submission: &GpuJobSubmission,
-) -> Result<String, Response<ProxyBody>> {
+) -> Result<Candidates, Response<ProxyBody>> {
     if submission.resource != GPU_AUTO_URI {
         if valid_gpu_resource_uri(&submission.resource) {
-            return Ok(submission.resource.clone());
+            return Ok(Candidates {
+                resources: vec![submission.resource.clone()],
+                auto: false,
+            });
         }
         return Err(error_response(
             StatusCode::BAD_REQUEST,
@@ -416,7 +453,7 @@ async fn resolve_resource(
             ));
         }
     };
-    let candidates = match state.machine.accessible_resources(token, pool_filter).await {
+    let accessible = match state.machine.accessible_resources(token, pool_filter).await {
         Ok(candidates) => candidates,
         Err(error) => {
             tracing::warn!(%error, "gpu.accessible_resources_failed");
@@ -427,24 +464,23 @@ async fn resolve_resource(
             ));
         }
     };
-    if candidates.is_empty() {
+    if accessible.is_empty() {
         return Err(error_response(
             StatusCode::FORBIDDEN,
             "no_accessible_gpu",
             "no GPU resource is shared with you in this context",
         ));
     }
-    match state
+    let ranked = state
         .registry
-        .pick_auto(&candidates, submission.gpus, submission.python_version)
-    {
-        Some(uri) => Ok(uri),
-        None => Err(error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "gpu_unavailable",
-            "no accessible GPU resource has capacity right now",
-        )),
+        .rank_auto(&accessible, submission.gpus, submission.python_version);
+    if ranked.is_empty() {
+        return Err(gpu_unavailable());
     }
+    Ok(Candidates {
+        resources: ranked,
+        auto: true,
+    })
 }
 
 fn lease_of(path: &str) -> Option<&str> {
@@ -503,6 +539,14 @@ fn resource_unavailable() -> Response<ProxyBody> {
         .headers_mut()
         .insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
     response
+}
+
+fn gpu_unavailable() -> Response<ProxyBody> {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "gpu_unavailable",
+        "no accessible GPU resource has capacity right now",
+    )
 }
 
 fn python_unavailable(state: &GpuApiState, resource: &str) -> Response<ProxyBody> {

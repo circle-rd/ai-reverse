@@ -13,6 +13,7 @@ use reverse_core::body::{ProxyBody, empty, full};
 use reverse_core::forward::error_response;
 use reverse_core::wire::{
     GPU_CANCEL_SUFFIX, GPU_INFO_PATH, GPU_JOBS_PATH, GpuEvent, GpuInfo, GpuJobRequest,
+    PythonVersion,
 };
 
 use crate::events;
@@ -85,7 +86,7 @@ impl GpuHandler {
             }
         };
         if let Some(version) = job.python_version
-            && !self.info.python_versions.contains(&version)
+            && !offers_python(&self.info.python_versions, version)
         {
             return error_response(
                 StatusCode::BAD_REQUEST,
@@ -165,6 +166,11 @@ fn job_id(path: &str) -> Option<&str> {
     let rest = path.strip_prefix(GPU_JOBS_PATH)?.strip_prefix('/')?;
     let id = rest.strip_suffix(GPU_CANCEL_SUFFIX)?;
     (!id.is_empty() && !id.contains('/')).then_some(id)
+}
+
+/// Whether this node offers the runtime a job asks for.
+fn offers_python(offered: &[PythonVersion], version: PythonVersion) -> bool {
+    offered.contains(&version)
 }
 
 fn ndjson(events: tokio::sync::mpsc::Receiver<GpuEvent>) -> Response<ProxyBody> {
@@ -293,5 +299,14 @@ mod tests {
         assert_eq!(job_id("/_agent/gpu/jobs/a/b/cancel"), None);
         assert_eq!(job_id("/_agent/gpu/jobs/lease-1"), None);
         assert_eq!(job_id("/_agent/gpu"), None);
+    }
+
+    #[test]
+    fn a_node_answers_only_for_the_runtimes_it_offers() {
+        let offered = [PythonVersion::Py312, PythonVersion::Py314];
+        assert!(offers_python(&offered, PythonVersion::Py312));
+        assert!(offers_python(&offered, PythonVersion::Py314));
+        assert!(!offers_python(&offered, PythonVersion::Py313));
+        assert!(!offers_python(&[], PythonVersion::Py314));
     }
 }

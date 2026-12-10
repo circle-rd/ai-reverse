@@ -1,10 +1,9 @@
 //! Signed usage events for finished GPU jobs.
 //!
-//! A job that debited no money still consumed GPU time, so the event is sent
-//! for every job. The event is delivered to the application that owns the
-//! resource accounting (raiversed); delivery failures are spooled to a bounded
-//! on-disk file and retried until the receiver confirms them. Delivery is
-//! idempotent: the receiver deduplicates on `leaseId`.
+//! Every job that accrued a cost is reported to the application that owns the resource
+//! accounting (raiversed); a delivery failure is spooled to a bounded on-disk file and
+//! retried until the receiver confirms it. Delivery is idempotent: the receiver
+//! deduplicates on `leaseId`.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -24,6 +23,8 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SPOOL_BYTES: u64 = 1024 * 1024;
 /// How often the background flusher retries the spool.
 const FLUSH_INTERVAL: Duration = Duration::from_secs(15);
+/// Bound on the flush that runs while the relay shuts down.
+const FINAL_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One finished job, as raiversed records it in its GPU usage ledger.
 #[derive(Debug, Clone, Serialize)]
@@ -55,7 +56,10 @@ pub struct UsageReporter {
     url: String,
     key: hmac::Key,
     spool_path: PathBuf,
+    /// Serializes appends and rewrites of the spool file; never held across a network call.
     spool: Mutex<()>,
+    /// Serializes flushes, so two of them cannot deliver the same lines twice.
+    flushing: Mutex<()>,
 }
 
 impl UsageReporter {
@@ -72,6 +76,7 @@ impl UsageReporter {
             key: hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes()),
             spool_path,
             spool: Mutex::new(()),
+            flushing: Mutex::new(()),
         })
     }
 
@@ -93,30 +98,46 @@ impl UsageReporter {
 
     /// Retries every spooled event; keeps the ones that still fail.
     pub async fn flush_spool(&self) {
-        let _guard = self.spool.lock().await;
-        let contents = match std::fs::read_to_string(&self.spool_path) {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
-            Err(error) => {
-                tracing::warn!(%error, path = %self.spool_path.display(), "gpu.usage_spool_unreadable");
-                return;
+        let _flushing = self.flushing.lock().await;
+        // The batch leaves the spool under a short lock; delivery runs without it, so a
+        // failing receiver cannot block the jobs that are still reporting.
+        let (batch, consumed) = {
+            let _guard = self.spool.lock().await;
+            match read_spool(&self.spool_path).await {
+                Ok(Some(contents)) => (lines_of(&contents), contents.len()),
+                Ok(None) => return,
+                Err(error) => {
+                    tracing::warn!(%error, path = %self.spool_path.display(), "gpu.usage_spool_unreadable");
+                    return;
+                }
             }
         };
         let mut pending: Vec<String> = Vec::new();
-        for line in contents.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
+        for line in &batch {
             match self.send(line.as_bytes()).await {
                 Ok(()) => {}
                 Err(error) => {
                     tracing::warn!(%error, "gpu.usage_spool_retry_failed");
-                    pending.push(line.to_owned());
+                    pending.push(line.clone());
                 }
             }
         }
-        rewrite_spool(&self.spool_path, &pending);
+        let _guard = self.spool.lock().await;
+        // Events spooled while the batch was in flight sit after the bytes already read.
+        match read_spool(&self.spool_path).await {
+            Ok(Some(contents)) => {
+                let appended = contents.get(consumed..).unwrap_or_default();
+                pending.extend(lines_of(appended));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, path = %self.spool_path.display(), "gpu.usage_spool_unreadable");
+                return;
+            }
+        }
+        if let Err(error) = replace_spool(&self.spool_path, &pending).await {
+            tracing::warn!(%error, path = %self.spool_path.display(), "gpu.usage_spool_rewrite_failed");
+        }
     }
 
     /// Retries the spool until shutdown.
@@ -126,8 +147,11 @@ impl UsageReporter {
             tokio::select! {
                 _ = ticker.tick() => self.flush_spool().await,
                 changed = shutdown.changed() => {
-                    if changed.is_ok() && *shutdown.borrow() {
-                        self.flush_spool().await;
+                    // A closed channel means every sender is gone: nothing is left to serve.
+                    if changed.is_err() || *shutdown.borrow() {
+                        if tokio::time::timeout(FINAL_FLUSH_TIMEOUT, self.flush_spool()).await.is_err() {
+                            tracing::warn!("gpu.usage_final_flush_timeout");
+                        }
                         return;
                     }
                 }
@@ -156,44 +180,96 @@ impl UsageReporter {
 
     async fn spool_event(&self, body: &[u8]) {
         let _guard = self.spool.lock().await;
-        let size = std::fs::metadata(&self.spool_path)
-            .map(|meta| meta.len())
-            .unwrap_or(0);
-        if size + body.len() as u64 > MAX_SPOOL_BYTES {
-            tracing::error!(path = %self.spool_path.display(), "gpu.usage_spool_full_event_dropped");
-            return;
-        }
-        let result = (|| -> io::Result<()> {
-            use std::io::Write;
-            if let Some(parent) = self.spool_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.spool_path)?;
-            file.write_all(body)?;
-            file.write_all(b"\n")?;
-            file.sync_all()
-        })();
-        if let Err(error) = result {
-            tracing::error!(%error, path = %self.spool_path.display(), "gpu.usage_spool_write_failed");
+        let path = self.spool_path.clone();
+        let body = body.to_vec();
+        match blocking(move || append_spooled(&path, &body)).await {
+            Ok(true) => {}
+            Ok(false) => tracing::error!(
+                path = %self.spool_path.display(),
+                "gpu.usage_spool_full_event_dropped"
+            ),
+            Err(error) => tracing::error!(
+                %error,
+                path = %self.spool_path.display(),
+                "gpu.usage_spool_write_failed"
+            ),
         }
     }
 }
 
-/// Replaces the spool with the undelivered lines, or removes it when empty.
-fn rewrite_spool(path: &Path, pending: &[String]) {
-    if pending.is_empty() {
-        let _ = std::fs::remove_file(path);
-        return;
+/// The non-empty lines of a spool file.
+fn lines_of(contents: &str) -> Vec<String> {
+    contents
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Appends one event; `Ok(false)` when the cap would be exceeded.
+fn append_spooled(path: &Path, body: &[u8]) -> io::Result<bool> {
+    use std::io::Write;
+
+    let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    // The newline is stored with the event, so it counts against the cap.
+    if size + body.len() as u64 + 1 > MAX_SPOOL_BYTES {
+        return Ok(false);
     }
-    let tmp = path.with_extension("tmp");
-    let contents = format!("{}\n", pending.join("\n"));
-    let result = std::fs::write(&tmp, contents).map(|()| std::fs::rename(&tmp, path));
-    if let Err(error) = result {
-        tracing::warn!(%error, path = %path.display(), "gpu.usage_spool_rewrite_failed");
-        let _ = std::fs::remove_file(&tmp);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    file.write_all(body)?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    Ok(true)
+}
+
+/// Replaces the spool with the undelivered lines, or removes it when empty.
+async fn replace_spool(path: &Path, pending: &[String]) -> io::Result<()> {
+    let path = path.to_owned();
+    let pending = pending.to_vec();
+    blocking(move || {
+        if pending.is_empty() {
+            return match std::fs::remove_file(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            };
+        }
+        let tmp = path.with_extension("tmp");
+        let contents = format!("{}\n", pending.join("\n"));
+        let result = std::fs::write(&tmp, contents).and_then(|()| std::fs::rename(&tmp, &path));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
+    })
+    .await
+}
+
+/// Reads the spool; `None` when it does not exist.
+async fn read_spool(path: &Path) -> io::Result<Option<String>> {
+    let path = path.to_owned();
+    blocking(move || match std::fs::read_to_string(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        other => other.map(Some),
+    })
+    .await
+}
+
+/// Runs one filesystem operation off the async workers.
+async fn blocking<T, F>(operation: F) -> io::Result<T>
+where
+    F: FnOnce() -> io::Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    match tokio::task::spawn_blocking(operation).await {
+        Ok(result) => result,
+        Err(error) => Err(io::Error::other(format!("spool task failed: {error}"))),
     }
 }
 
@@ -213,6 +289,16 @@ pub enum UsageError {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+
+    use bytes::Bytes;
+    use http::{Request, Response};
+    use http_body_util::BodyExt;
+    use hyper::body::Incoming;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use reverse_core::body::full;
+
     use super::*;
 
     fn event(lease: &str) -> UsageEvent {
@@ -231,6 +317,47 @@ mod tests {
         }
     }
 
+    /// A receiver that answers 204 and keeps every body it was sent.
+    async fn receiver() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = received.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |request: Request<Incoming>| {
+                        let seen = seen.clone();
+                        async move {
+                            let body = request
+                                .into_body()
+                                .collect()
+                                .await
+                                .expect("body")
+                                .to_bytes();
+                            seen.lock()
+                                .expect("received")
+                                .push(String::from_utf8_lossy(&body).into_owned());
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::NO_CONTENT)
+                                    .body(full(Bytes::new()))
+                                    .expect("response"),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        (format!("http://{addr}/usage"), received)
+    }
+
     #[test]
     fn the_event_serializes_in_camel_case_and_skips_absent_ids() {
         let json = serde_json::to_string(&event("lease-1")).unwrap();
@@ -242,14 +369,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_delivery_is_spooled_and_replayed() {
-        let dir = std::env::temp_dir().join(format!("usage-spool-{}", std::process::id()));
-        let spool = dir.join("events.ndjson");
+    async fn a_failed_delivery_is_spooled() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let spool = dir.path().join("events.ndjson");
         let reporter = UsageReporter::new("http://127.0.0.1:1/usage", "secret", spool.clone())
             .expect("reporter");
         reporter.report(&event("lease-x")).await;
         let contents = std::fs::read_to_string(&spool).expect("spool written");
         assert!(contents.contains("\"leaseId\":\"lease-x\""));
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_spooled_event_is_replayed_when_the_receiver_answers() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let spool = dir.path().join("events.ndjson");
+        let offline = UsageReporter::new("http://127.0.0.1:1/usage", "secret", spool.clone())
+            .expect("reporter");
+        offline.report(&event("lease-replay")).await;
+        assert!(spool.exists(), "the failed delivery is spooled");
+
+        let (url, received) = receiver().await;
+        let reporter = UsageReporter::new(&url, "secret", spool.clone()).expect("reporter");
+        reporter.flush_spool().await;
+
+        let bodies = received.lock().expect("received");
+        assert_eq!(bodies.len(), 1);
+        assert!(bodies[0].contains("\"leaseId\":\"lease-replay\""));
+        assert!(!spool.exists(), "a delivered event leaves no spool");
+    }
+
+    #[tokio::test]
+    async fn the_spool_refuses_an_event_that_would_exceed_its_cap() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let spool = dir.path().join("events.ndjson");
+        std::fs::write(&spool, vec![b'x'; MAX_SPOOL_BYTES as usize]).expect("filled spool");
+        let reporter = UsageReporter::new("http://127.0.0.1:1/usage", "secret", spool.clone())
+            .expect("reporter");
+        reporter.report(&event("lease-full")).await;
+        assert_eq!(
+            std::fs::metadata(&spool).expect("spool").len(),
+            MAX_SPOOL_BYTES
+        );
     }
 }

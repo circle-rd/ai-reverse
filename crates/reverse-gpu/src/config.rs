@@ -1,7 +1,7 @@
 //! Typed GPU node configuration, validated at startup.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -79,6 +79,10 @@ impl GpuConfig {
             }
         }
 
+        let credential_file = PathBuf::from(
+            env.optional("GPU_CREDENTIAL_FILE")?
+                .unwrap_or_else(|| DEFAULT_CREDENTIAL_FILE.to_owned()),
+        );
         let resource_name = match env.optional("GPU_NAME")? {
             Some(raw) => {
                 let name = raw.trim().to_ascii_lowercase();
@@ -90,7 +94,7 @@ impl GpuConfig {
                 }
                 name
             }
-            None => default_resource_name(),
+            None => stable_resource_name(&credential_file)?,
         };
 
         let client_id = env
@@ -261,10 +265,7 @@ impl GpuConfig {
                     client_id,
                     resource,
                     scope,
-                    credential_file: PathBuf::from(
-                        env.optional("GPU_CREDENTIAL_FILE")?
-                            .unwrap_or_else(|| DEFAULT_CREDENTIAL_FILE.to_owned()),
-                    ),
+                    credential_file,
                     label: "reverse-gpu".to_owned(),
                 },
                 connect_timeout: env.duration_secs("GPU_CONNECT_TIMEOUT_SECS", 5)?,
@@ -289,8 +290,77 @@ impl GpuConfig {
     }
 }
 
-/// The default node name: `<hostname-slug>-<4 hex>`, unique per enrolment.
-fn default_resource_name() -> String {
+/// The node name, kept beside the credential so a restart keeps the same resource.
+///
+/// A name drawn at every start would publish a new `gpu://u-<user>/<name>` resource on each
+/// restart, orphaning the leases and the owner settings of the previous one.
+fn stable_resource_name(credential_file: &Path) -> Result<String, ConfigError> {
+    let path = name_file(credential_file);
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => {
+            let name = raw.trim().to_ascii_lowercase();
+            if !valid_resource_name(&name) {
+                return Err(ConfigError::invalid(
+                    "GPU_NAME",
+                    format!(
+                        "{} holds an invalid node name; remove it or set GPU_NAME",
+                        path.display()
+                    ),
+                ));
+            }
+            return Ok(name);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(ConfigError::invalid(
+                "GPU_NAME",
+                format!("cannot read {}: {error}", path.display()),
+            ));
+        }
+    }
+    let name = generate_resource_name()?;
+    store_name(&path, &name)?;
+    Ok(name)
+}
+
+/// The file the generated node name is kept in, next to the credential.
+fn name_file(credential_file: &Path) -> PathBuf {
+    let mut name = credential_file.as_os_str().to_owned();
+    name.push(".name");
+    PathBuf::from(name)
+}
+
+/// Stores the name readable by the owner only, atomically.
+fn store_name(path: &Path, name: &str) -> Result<(), ConfigError> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let written = (|| -> std::io::Result<()> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("tmp");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(name.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    written.map_err(|error| {
+        ConfigError::invalid(
+            "GPU_NAME",
+            format!("cannot write {}: {error}", path.display()),
+        )
+    })
+}
+
+/// A fresh node name: `<hostname-slug>-<4 hex>`.
+fn generate_resource_name() -> Result<String, ConfigError> {
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
         .ok()
         .or_else(|| std::env::var("HOSTNAME").ok())
@@ -302,8 +372,13 @@ fn default_resource_name() -> String {
         slug
     };
     let mut random = [0_u8; 2];
-    let _ = getrandom::fill(&mut random);
-    format!("{slug}-{:02x}{:02x}", random[0], random[1])
+    getrandom::fill(&mut random).map_err(|error| {
+        ConfigError::invalid(
+            "GPU_NAME",
+            format!("cannot draw a random node name: {error}"),
+        )
+    })?;
+    Ok(format!("{slug}-{:02x}{:02x}", random[0], random[1]))
 }
 
 fn slugify(raw: &str) -> String {
@@ -447,11 +522,64 @@ mod tests {
     }
 
     #[test]
-    fn the_default_resource_name_is_unique_and_valid() {
-        let a = default_resource_name();
-        let b = default_resource_name();
+    fn a_generated_resource_name_is_unique_and_valid() {
+        let a = generate_resource_name().unwrap();
+        let b = generate_resource_name().unwrap();
         assert_ne!(a, b);
         assert!(valid_resource_name(&a), "{a}");
+    }
+
+    fn state_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("reverse-gpu-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn a_generated_resource_name_survives_a_restart() {
+        let dir = state_dir("name");
+        let credential = dir.join("credential");
+        let first = stable_resource_name(&credential).expect("name");
+        let second = stable_resource_name(&credential).expect("name");
+        assert_eq!(first, second);
+        assert_eq!(
+            std::fs::read_to_string(name_file(&credential)).expect("stored"),
+            first
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_corrupt_name_file_is_refused() {
+        let dir = state_dir("corrupt");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let credential = dir.join("credential");
+        std::fs::write(name_file(&credential), "Rig_1").expect("write");
+        assert!(stable_resource_name(&credential).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_node_without_gpu_name_keeps_the_name_it_generated() {
+        let dir = state_dir("config");
+        let credential = dir.join("credential");
+        let load_without_name = || {
+            let map: HashMap<String, String> = BASE
+                .iter()
+                .filter(|(key, _)| *key != "GPU_NAME")
+                .chain(std::iter::once(&(
+                    "GPU_CREDENTIAL_FILE",
+                    credential.to_str().expect("path"),
+                )))
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            GpuConfig::from_env(&Env::new(move |key| map.get(key).cloned())).expect("config")
+        };
+        let first = load_without_name();
+        let second = load_without_name();
+        assert!(valid_resource_name(&first.resource_name));
+        assert_eq!(first.resource_name, second.resource_name);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -288,6 +288,8 @@ pin_image() {
     esac
     repo=${image%:*}
     if [ "$SKIP_PULL" -eq 0 ]; then
+        ${SUDO[@]} docker buildx version >/dev/null 2>&1 \
+            || die "docker buildx is required to resolve image digests; install docker-buildx-plugin or pass --skip-pull"
         digest=$(${SUDO[@]} docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image" 2>/dev/null) \
             || die "cannot resolve a digest for $image"
         case "$digest" in

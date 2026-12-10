@@ -164,10 +164,16 @@ pub(crate) async fn billing(plan: BillingPlan, mut stopped: mpsc::Receiver<()>) 
         if amount >= MIN_DEBIT {
             accrued_cost = round6(accrued_cost + round6(amount));
             let _ = debit(&plan, billed_secs, final_target, amount).await;
+            billed_secs = final_target;
         }
     }
 
-    record_usage(&plan, billed_secs, accrued_cost, started_at_ms).await;
+    // A job that accrued no cost is not a provider usage record: the receiver's ledger
+    // books one row per event, so a free job would enter the provider accounting with a
+    // zero cost.
+    if accrued_cost > 0.0 {
+        record_usage(&plan, billed_secs, accrued_cost, started_at_ms).await;
+    }
     if !normal {
         if cancel_node(&plan).await {
             tracing::info!(lease = %plan.lease_id, "gpu.node_cancel_confirmed");
@@ -506,6 +512,54 @@ mod billing_tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].resource_uri, "gpu://u-a/rig");
         assert_eq!(events[0].lease_id, "lease-1");
+    }
+
+    #[tokio::test]
+    async fn the_usage_event_covers_the_window_of_the_final_debit() {
+        let wallet = Arc::new(ScriptedWallet::default());
+        let (route, _stub) = test_route().await;
+        let usage = Arc::new(ScriptedUsage::default());
+        let mut plan = plan(wallet.clone(), usage.clone(), route);
+        // No tick fires before the stop, so the whole job is settled at the end.
+        plan.billing_tick = Duration::from_secs(3600);
+        let (stop, stopped) = mpsc::channel(1);
+        let task = tokio::spawn(billing(plan, stopped));
+        let _ = stop.send(()).await;
+        task.await.expect("billing task");
+        let keys = wallet.keys.lock().expect("keys");
+        let last = keys.last().expect("the final settlement debits a window");
+        let window = last
+            .trim_start_matches("gpu:lease-1:")
+            .split('=')
+            .next()
+            .expect("window");
+        let to: u64 = window
+            .split('-')
+            .nth(1)
+            .expect("to")
+            .parse()
+            .expect("seconds");
+        let events = usage.events.lock().expect("events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].billed_seconds, to,
+            "the event must report the seconds that were charged"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_free_job_records_no_provider_usage() {
+        let wallet = Arc::new(ScriptedWallet::default());
+        let (route, _stub) = test_route().await;
+        let usage = Arc::new(ScriptedUsage::default());
+        let mut plan = plan(wallet.clone(), usage.clone(), route);
+        plan.price = None;
+        let (stop, stopped) = mpsc::channel(1);
+        let task = tokio::spawn(billing(plan, stopped));
+        let _ = stop.send(()).await;
+        task.await.expect("billing task");
+        assert!(wallet.keys.lock().expect("keys").is_empty());
+        assert!(usage.events.lock().expect("events").is_empty());
     }
 
     #[tokio::test]

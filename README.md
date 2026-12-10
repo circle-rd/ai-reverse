@@ -302,7 +302,7 @@ Plain-text transport to a non-loopback relay is refused unless
 | `RELAY_GPU_MAX_JOB_BYTES` | no | Largest job body; larger submissions get 413. Default 16777216. |
 | `RELAY_GPU_TOPUP_URL` | no | Where a 402 answer sends the consumer. |
 | `RELAY_USAGE_URL` | no | Explicit usage-event endpoint; defaults to the inventory URL with its last path segment replaced by `usage`. |
-| `RELAY_GPU_USAGE_SPOOL` | no | Path of the on-disk spool for usage events that could not be delivered. Default: a `reverse-relay-gpu-usage.ndjson` file in the temp directory. Bounded to 1 MiB; events beyond the cap are dropped and logged. |
+| `RELAY_GPU_USAGE_SPOOL` | required with GPU sharing | Absolute path, in a durable volume the relay owns, of the on-disk spool for usage events that could not be delivered. Bounded to 1 MiB; events beyond the cap are dropped and logged. A shared temporary directory is refused: another local user could pre-create the file and have its lines replayed under the relay's signature. |
 
 `*` The two `RELAY_GPU_*` client credentials are set together or not at all, and enabling
 GPU sharing requires the inventory settings above (`RELAY_INVENTORY_URL`,
@@ -536,6 +536,14 @@ The workflows publish `ghcr.io/circle-rd/ai-reverse-agent` (`Dockerfile`),
 
 Pin the image by digest in production.
 
+The GPU sandbox image `ghcr.io/circle-rd/jupyverse-gpu` exists once per Python
+runtime, so its tags carry the runtime and it never publishes a bare `X.Y`/`X.Y.Z`:
+`3.12`, `3.13` and `3.14` plus `<runtime>-X.Y.Z` from a tag, `<runtime>-nightly`
+from a manual dispatch, `nightly` as an alias of the Python 3.12 sandbox for old
+nodes and `latest` as an alias of the Python 3.14 sandbox. The sandbox is built on
+`ghcr.io/circle-rd/jupyverse-base:26.04`, which the same workflows publish and
+which the sandbox build consumes by digest.
+
 ### Agent image
 
 `ai-reverse-agent` runs the agent on distroless glibc next to nvtop 3.4.0 (built from a
@@ -579,7 +587,8 @@ It needs Debian or Ubuntu, an NVIDIA driver already installed (`nvidia-smi` must
 work) and sudo rights. Podman older than 5.1 cannot read CDI v0.7 specs, so the
 script regenerates `/etc/cdi/nvidia.yaml` with
 `--feature-flag=no-additional-gids-for-device-nodes`, which omits `additionalGids`.
-The installer pulls Python 3.14 by default; `--sandbox-images` adds 3.12/3.13.
+The installer selects Python 3.14 by default; `--sandbox-images` replaces that
+selection, so list 3.14 as well when you want all three runtimes.
 Each `--sandbox-image VERSION=IMAGE` overrides one runtime; tags are resolved to
 their immutable digests before the stack is written. `--skip-pull` reuses the
 node image already in Docker and the sandbox images already in the user's Podman

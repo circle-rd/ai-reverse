@@ -355,19 +355,22 @@ impl GpuRegistry {
             .unwrap_or(0)
     }
 
-    /// Picks the resource to route an auto job to: online, with capacity,
-    /// cheapest price first, then least loaded, then by URI for determinism.
+    /// Ranks the resources an auto job may run on: only those whose owner allows the
+    /// requested devices and that have a node with capacity for them, cheapest price first,
+    /// then least loaded, then by URI for determinism.
     #[must_use]
-    pub fn pick_auto(
+    pub fn rank_auto(
         &self,
         candidates: &[String],
         gpus: u32,
         python: Option<PythonVersion>,
-    ) -> Option<String> {
-        let mut best: Option<(u64, usize, String)> = None;
+    ) -> Vec<String> {
+        let mut ranked: Vec<(u64, usize, &String)> = Vec::new();
         for uri in candidates {
-            let slots = self.available_slots(uri, gpus, python);
-            if slots == 0 {
+            if gpus > self.max_gpus(uri) {
+                continue;
+            }
+            if self.available_slots(uri, gpus, python) == 0 {
                 continue;
             }
             let price = self
@@ -377,13 +380,10 @@ impl GpuRegistry {
                 .unwrap_or(0.0);
             // Integer micro-units keep the ordering exact and total.
             let price_micros = (price * 1_000_000.0) as u64;
-            let load = self.lease_load(uri);
-            let key = (price_micros, load, uri.clone());
-            if best.as_ref().is_none_or(|current| key < *current) {
-                best = Some(key);
-            }
+            ranked.push((price_micros, self.lease_load(uri), uri));
         }
-        best.map(|(_, _, uri)| uri)
+        ranked.sort_unstable();
+        ranked.into_iter().map(|(_, _, uri)| uri.clone()).collect()
     }
 
     /// Every Python runtime at least one connected node offers, sorted.
@@ -790,7 +790,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_pick_prefers_the_cheapest_online_resource() {
+    fn auto_ranking_prefers_the_cheapest_online_resource() {
         let registry = test_registry();
         let _a = registry.attach(
             &rig_info("a", 1),
@@ -807,16 +807,16 @@ mod tests {
             sender(),
         );
         set_prices(&registry, &[("gpu://u-t/a", "1.5"), ("gpu://u-t/b", "0.5")]);
-        let pick = registry.pick_auto(
+        let ranked = registry.rank_auto(
             &["gpu://u-t/a".to_owned(), "gpu://u-t/b".to_owned()],
             1,
             Some(PythonVersion::Py314),
         );
-        assert_eq!(pick.as_deref(), Some("gpu://u-t/b"));
+        assert_eq!(ranked, vec!["gpu://u-t/b", "gpu://u-t/a"]);
     }
 
     #[test]
-    fn auto_pick_skips_resources_without_capacity() {
+    fn auto_ranking_skips_resources_without_capacity() {
         let registry = test_registry();
         let _a = registry.attach(
             &rig_info("a", 1),
@@ -836,19 +836,58 @@ mod tests {
             .try_acquire("gpu://u-t/a", 1, "alice", "lease-1", GpuLimits::default())
             .expect("lease");
         set_prices(&registry, &[("gpu://u-t/a", "0.1"), ("gpu://u-t/b", "9.9")]);
-        let pick = registry.pick_auto(
+        let ranked = registry.rank_auto(
             &["gpu://u-t/a".to_owned(), "gpu://u-t/b".to_owned()],
             1,
             Some(PythonVersion::Py314),
         );
-        assert_eq!(pick.as_deref(), Some("gpu://u-t/b"));
+        assert_eq!(ranked, vec!["gpu://u-t/b"]);
     }
 
     #[test]
-    fn auto_pick_returns_none_when_nothing_is_available() {
+    fn auto_ranking_skips_a_resource_that_allows_fewer_devices() {
         let registry = test_registry();
-        let pick = registry.pick_auto(&["gpu://u-t/offline".to_owned()], 1, None);
-        assert_eq!(pick, None);
+        let _a = registry.attach(
+            &rig_info("a", 4),
+            "gpu://u-t/a".to_owned(),
+            "n1".into(),
+            "o".into(),
+            sender(),
+        );
+        let _b = registry.attach(
+            &rig_info("b", 4),
+            "gpu://u-t/b".to_owned(),
+            "n2".into(),
+            "o".into(),
+            sender(),
+        );
+        assert!(registry.set_settings(&[
+            GpuSettings {
+                resource_uri: "gpu://u-t/a".to_owned(),
+                price_usd_per_gpu_hour:
+                    reverse_core::inventory::Price::parse("0.1").expect("price"),
+                max_gpus: 1,
+            },
+            GpuSettings {
+                resource_uri: "gpu://u-t/b".to_owned(),
+                price_usd_per_gpu_hour:
+                    reverse_core::inventory::Price::parse("9.9").expect("price"),
+                max_gpus: 4,
+            },
+        ]));
+        let ranked = registry.rank_auto(
+            &["gpu://u-t/a".to_owned(), "gpu://u-t/b".to_owned()],
+            2,
+            Some(PythonVersion::Py314),
+        );
+        assert_eq!(ranked, vec!["gpu://u-t/b"]);
+    }
+
+    #[test]
+    fn auto_ranking_is_empty_when_nothing_is_available() {
+        let registry = test_registry();
+        let ranked = registry.rank_auto(&["gpu://u-t/offline".to_owned()], 1, None);
+        assert!(ranked.is_empty());
     }
 
     #[test]

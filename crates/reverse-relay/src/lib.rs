@@ -74,13 +74,13 @@ impl Relay {
             None => None,
         };
         let usage = match (&config.gpu, &config.inventory) {
-            (Some(_), Some(inventory)) => Some(
+            (Some(gpu), Some(inventory)) => Some(
                 UsageReporter::new(
                     &inventory.usage_url,
                     inventory.secret.expose(),
-                    inventory.usage_spool.clone(),
+                    gpu.usage_spool.clone(),
                 )
-                .map_err(RelayError::Gpu)?,
+                .map_err(RelayError::Usage)?,
             ),
             _ => None,
         };
