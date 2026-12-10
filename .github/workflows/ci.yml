@@ -114,8 +114,6 @@ jobs:
           context: deploy/gpu-image
           file: deploy/gpu-image/Dockerfile.base
           push: false
-          load: true
-          tags: jupyverse-base:26.04
           cache-from: type=gha,scope=gpu-base
           cache-to: type=gha,mode=max,scope=gpu-base
 
@@ -125,6 +123,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      packages: read
     strategy:
       fail-fast: false
       matrix:
@@ -138,17 +137,20 @@ jobs:
             exit 1
           fi
       - uses: docker/setup-buildx-action@v3
-      # The base is built from this commit and loaded locally instead of pulled from the
-      # registry, so the sandbox under test is the one this change produces and nothing
-      # is published.
-      - uses: docker/build-push-action@v6
+      - uses: docker/login-action@v3
         with:
-          context: deploy/gpu-image
-          file: deploy/gpu-image/Dockerfile.base
-          push: false
-          load: true
-          tags: jupyverse-base:26.04
-          cache-from: type=gha,scope=gpu-base
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # A pull request pulls the published base by digest and publishes nothing: the base
+      # recipe of this commit is validated by the gpu-base job, and the sandbox is validated
+      # against the base it will consume.
+      - name: Resolve the published base
+        id: base
+        run: |
+          image="ghcr.io/${{ github.repository_owner }}/jupyverse-base"
+          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image:26.04")
+          echo "image=$image@$digest" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v6
         with:
           context: deploy/gpu-image
@@ -157,7 +159,7 @@ jobs:
           load: true
           tags: jupyverse-gpu:ci-${{ matrix.python }}
           build-args: |
-            BASE_IMAGE=jupyverse-base:26.04
+            BASE_IMAGE=${{ steps.base.outputs.image }}
             PYTHON_VERSION=${{ matrix.python }}
           cache-from: type=gha,scope=gpu-sandbox-${{ matrix.python }}
           cache-to: type=gha,mode=max,scope=gpu-sandbox-${{ matrix.python }}

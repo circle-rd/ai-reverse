@@ -46,8 +46,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Relay: a node built before resources replaced teams still attaches — its
   `teamSlug` becomes its resource name — and the alias is removed once no such
   node is deployed.
-- CI no longer publishes `jupyverse-base` from a pull request: the image is
-  built read-only, and the release and nightly sandbox builds consume it by
+- CI no longer publishes `jupyverse-base` from a pull request: the base job only
+  validates the recipe, the sandbox jobs build on the published base by digest,
+  and the release and nightly builds consume the base they just pushed by
   digest.
 
 ### Fixed
