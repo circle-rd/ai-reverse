@@ -18,10 +18,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `org:<id>`). `gpu://auto` ranks every online resource the caller is allowed to
   use that can serve the job — cheapest first, then least loaded — and falls back
   to the next one when the first fills up; a resource whose owner allows fewer
-  devices than the job asks is not ranked. An unusable/absent grant answers
-  `403 no_accessible_gpu`, no capacity answers `503 gpu_unavailable`, a resource
-  that could not be checked answers `502 authorization_unavailable`. Explicit
-  resources answer as before. `GpuApiState`/errors: `pool_busy` → `resource_busy`,
+  devices than the job asks is not ranked. No accessible resource at all answers
+  `403 no_accessible_gpu`, a resource list whose decisions all deny the job
+  answers `403 denied`, a resource that could not be checked answers
+  `502 authorization_unavailable` and no capacity answers `503 gpu_unavailable`.
+  Explicit resources answer as before. `GpuApiState`/errors: `pool_busy` → `resource_busy`,
   `pool_unavailable` → `resource_unavailable`, `gpus_exceed_pool_limit` →
   `gpus_exceed_resource_limit`.
 - Relay: the provider usage record is no longer posted to auth-service. A job
