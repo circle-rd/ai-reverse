@@ -11,8 +11,11 @@ services:
     env_file:
       - .env
     volumes:
-      # Durable spool for the GPU usage events (RELAY_GPU_USAGE_SPOOL); the
-      # container is otherwise read-only.
+      # Durable spool for the GPU usage events (RELAY_GPU_USAGE_SPOOL); the container is
+      # otherwise read-only. Docker creates ./relay-state owned by root on the first `up`
+      # while the relay runs as UID 65532, so the spool could not be written: create the
+      # directory first with
+      #   mkdir relay-state && sudo chown 65532:65532 relay-state
       - ./relay-state:/var/lib/reverse-relay
     expose:
       - "8080"

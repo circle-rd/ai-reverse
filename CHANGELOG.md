@@ -15,11 +15,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   models; pricing and the device cap are per resource.
 - Relay: the job API is now `POST /gpu/v1/jobs` with the resource in the body
   (`resource`, plus optional `context`: `mine` (default), `worldwide` or
-  `org:<id>`). `gpu://auto` routes to the cheapest online resource the caller is
-  allowed to use; an unusable/absent grant answers `403 no_accessible_gpu`, no
-  capacity answers `503 gpu_unavailable`. Explicit resources answer as before.
-  `GpuApiState`/errors: `pool_busy` → `resource_busy`, `pool_unavailable` →
-  `resource_unavailable`, `gpus_exceed_pool_limit` → `gpus_exceed_resource_limit`.
+  `org:<id>`). `gpu://auto` ranks every online resource the caller is allowed to
+  use that can serve the job — cheapest first, then least loaded — and falls back
+  to the next one when the first fills up; a resource whose owner allows fewer
+  devices than the job asks is not ranked. An unusable/absent grant answers
+  `403 no_accessible_gpu`, no capacity answers `503 gpu_unavailable`, a resource
+  that could not be checked answers `502 authorization_unavailable`. Explicit
+  resources answer as before. `GpuApiState`/errors: `pool_busy` → `resource_busy`,
+  `pool_unavailable` → `resource_unavailable`, `gpus_exceed_pool_limit` →
+  `gpus_exceed_resource_limit`.
 - Relay: the provider usage record is no longer posted to auth-service. A job
   that accrued a cost now emits a signed usage event to raiversed
   (`POST <usage URL>`; the inventory URL with its last path segment replaced by
@@ -36,10 +40,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   per resource.
 - auth-service is not required for GPU metering; it only authorizes the resource
   URI and debits the wallet as before.
-- Relay: `gpu://auto` ranks every resource the caller may use and falls back to
-  the next candidate when the one it ranked first fills up, instead of answering
-  `503` while another resource still has capacity; a resource whose owner allows
-  fewer devices than the job asks is not ranked at all.
 - `reverse-gpu`: a generated node name is now kept next to the credential, so a
   restart keeps the same `gpu://u-<user>/<name>` resource instead of publishing
   a new one; the name is still overridable with `GPU_NAME`.

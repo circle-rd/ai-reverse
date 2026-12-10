@@ -340,7 +340,11 @@ fn store_name(path: &Path, name: &str) -> Result<(), ConfigError> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("tmp");
+        // A name-specific temporary path: `with_extension` would land on the credential's
+        // own `credential.tmp` and the two writers could destroy each other's file.
+        let mut temporary = path.as_os_str().to_owned();
+        temporary.push(".tmp");
+        let tmp = PathBuf::from(temporary);
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -545,6 +549,10 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(name_file(&credential)).expect("stored"),
             first
+        );
+        assert!(
+            !credential.with_extension("tmp").exists(),
+            "the credential's own temporary file must stay untouched"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

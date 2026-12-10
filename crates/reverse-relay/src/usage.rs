@@ -56,8 +56,10 @@ pub struct UsageReporter {
     url: String,
     key: hmac::Key,
     spool_path: PathBuf,
-    /// Serializes appends and rewrites of the spool file; never held across a network call.
-    spool: Mutex<()>,
+    /// Serializes every access to the spool file. It is taken inside the blocking
+    /// operations, never across an `await`: a flush cancelled by its timeout cannot let an
+    /// append slip between the read of the batch and the rewrite that follows.
+    spool: Arc<std::sync::Mutex<()>>,
     /// Serializes flushes, so two of them cannot deliver the same lines twice.
     flushing: Mutex<()>,
 }
@@ -75,7 +77,7 @@ impl UsageReporter {
             url: url.to_owned(),
             key: hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes()),
             spool_path,
-            spool: Mutex::new(()),
+            spool: Arc::new(std::sync::Mutex::new(())),
             flushing: Mutex::new(()),
         })
     }
@@ -99,17 +101,23 @@ impl UsageReporter {
     /// Retries every spooled event; keeps the ones that still fail.
     pub async fn flush_spool(&self) {
         let _flushing = self.flushing.lock().await;
-        // The batch leaves the spool under a short lock; delivery runs without it, so a
-        // failing receiver cannot block the jobs that are still reporting.
-        let (batch, consumed) = {
-            let _guard = self.spool.lock().await;
-            match read_spool(&self.spool_path).await {
-                Ok(Some(contents)) => (lines_of(&contents), contents.len()),
-                Ok(None) => return,
-                Err(error) => {
-                    tracing::warn!(%error, path = %self.spool_path.display(), "gpu.usage_spool_unreadable");
-                    return;
-                }
+        // The batch is read under the file lock and delivered without it, so a failing
+        // receiver cannot block the jobs that are still reporting.
+        let read = {
+            let lock = self.spool.clone();
+            let path = self.spool_path.clone();
+            blocking(move || {
+                let _guard = lock.lock().expect("the spool lock is never poisoned");
+                read_spool(&path)
+            })
+            .await
+        };
+        let (batch, consumed) = match read {
+            Ok(Some(contents)) => (lines_of(&contents), contents.len()),
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, path = %self.spool_path.display(), "gpu.usage_spool_unreadable");
+                return;
             }
         };
         let mut pending: Vec<String> = Vec::new();
@@ -122,20 +130,24 @@ impl UsageReporter {
                 }
             }
         }
-        let _guard = self.spool.lock().await;
-        // Events spooled while the batch was in flight sit after the bytes already read.
-        match read_spool(&self.spool_path).await {
-            Ok(Some(contents)) => {
-                let appended = contents.get(consumed..).unwrap_or_default();
-                pending.extend(lines_of(appended));
-            }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(%error, path = %self.spool_path.display(), "gpu.usage_spool_unreadable");
-                return;
-            }
-        }
-        if let Err(error) = replace_spool(&self.spool_path, &pending).await {
+        // The commit keeps what failed plus every event spooled while the batch was in
+        // flight, and it runs to completion even when this future is dropped.
+        let committed = {
+            let lock = self.spool.clone();
+            let path = self.spool_path.clone();
+            blocking(move || {
+                let _guard = lock.lock().expect("the spool lock is never poisoned");
+                let appended = match read_spool(&path)? {
+                    Some(contents) => contents.get(consumed..).unwrap_or_default().to_owned(),
+                    None => String::new(),
+                };
+                let mut keep = pending;
+                keep.extend(lines_of(&appended));
+                replace_spool(&path, &keep)
+            })
+            .await
+        };
+        if let Err(error) = committed {
             tracing::warn!(%error, path = %self.spool_path.display(), "gpu.usage_spool_rewrite_failed");
         }
     }
@@ -179,10 +191,15 @@ impl UsageReporter {
     }
 
     async fn spool_event(&self, body: &[u8]) {
-        let _guard = self.spool.lock().await;
+        let lock = self.spool.clone();
         let path = self.spool_path.clone();
         let body = body.to_vec();
-        match blocking(move || append_spooled(&path, &body)).await {
+        match blocking(move || {
+            let _guard = lock.lock().expect("the spool lock is never poisoned");
+            append_spooled(&path, &body)
+        })
+        .await
+        {
             Ok(true) => {}
             Ok(false) => tracing::error!(
                 path = %self.spool_path.display(),
@@ -230,35 +247,35 @@ fn append_spooled(path: &Path, body: &[u8]) -> io::Result<bool> {
 }
 
 /// Replaces the spool with the undelivered lines, or removes it when empty.
-async fn replace_spool(path: &Path, pending: &[String]) -> io::Result<()> {
-    let path = path.to_owned();
-    let pending = pending.to_vec();
-    blocking(move || {
-        if pending.is_empty() {
-            return match std::fs::remove_file(&path) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                other => other,
-            };
-        }
-        let tmp = path.with_extension("tmp");
-        let contents = format!("{}\n", pending.join("\n"));
-        let result = std::fs::write(&tmp, contents).and_then(|()| std::fs::rename(&tmp, &path));
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        result
-    })
-    .await
+fn replace_spool(path: &Path, pending: &[String]) -> io::Result<()> {
+    use std::io::Write;
+
+    if pending.is_empty() {
+        return match std::fs::remove_file(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        };
+    }
+    let tmp = path.with_extension("tmp");
+    let result = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(format!("{}\n", pending.join("\n")).as_bytes())?;
+        // Without the sync, a crash right after the rename can leave an empty spool.
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Reads the spool; `None` when it does not exist.
-async fn read_spool(path: &Path) -> io::Result<Option<String>> {
-    let path = path.to_owned();
-    blocking(move || match std::fs::read_to_string(&path) {
+fn read_spool(path: &Path) -> io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         other => other.map(Some),
-    })
-    .await
+    }
 }
 
 /// Runs one filesystem operation off the async workers.

@@ -203,6 +203,7 @@ the private network for LiteLLM to call.
 ```bash
 cp deploy/relay/.env.example deploy/relay/.env   # then edit it
 cd deploy/relay
+mkdir relay-state && sudo chown 65532:65532 relay-state   # spool volume the relay can write
 docker compose -f compose.example.yml pull
 docker compose -f compose.example.yml up -d
 ```

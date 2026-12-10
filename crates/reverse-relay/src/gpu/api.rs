@@ -151,6 +151,9 @@ async fn submit(request: Request<Incoming>, state: Arc<GpuApiState>) -> Response
     let mut granted: Option<(String, Decision, GpuRoute)> = None;
     let mut python_missing: Option<String> = None;
     let mut wallet_checked = false;
+    let mut checked = 0_usize;
+    let mut denied = 0_usize;
+    let mut authorize_failed = false;
     for (index, resource) in candidates.resources.iter().enumerate() {
         if submission.gpus > state.registry.max_gpus(resource) {
             if !candidates.auto {
@@ -163,9 +166,13 @@ async fn submit(request: Request<Incoming>, state: Arc<GpuApiState>) -> Response
             continue;
         }
         let decision = match state.machine.authorize(&token, resource).await {
-            Ok(decision) => decision,
+            Ok(decision) => {
+                checked += 1;
+                decision
+            }
             Err(error) => {
                 tracing::warn!(%error, resource = %resource, "gpu.authorize_failed");
+                authorize_failed = true;
                 if !candidates.auto {
                     return error_response(
                         StatusCode::BAD_GATEWAY,
@@ -177,6 +184,7 @@ async fn submit(request: Request<Incoming>, state: Arc<GpuApiState>) -> Response
             }
         };
         if decision.decision != "allow" {
+            denied += 1;
             if !candidates.auto {
                 return error_response(
                     StatusCode::FORBIDDEN,
@@ -235,6 +243,18 @@ async fn submit(request: Request<Incoming>, state: Arc<GpuApiState>) -> Response
         return match (candidates.auto, python_missing) {
             (false, Some(resource)) => python_unavailable(&state, &resource),
             (false, None) => resource_unavailable(),
+            // An auto job that never found a resource says why: a check that could not be
+            // made is not a lack of capacity.
+            (true, _) if authorize_failed => error_response(
+                StatusCode::BAD_GATEWAY,
+                "authorization_unavailable",
+                "the resources could not be checked",
+            ),
+            (true, _) if checked > 0 && denied == checked => error_response(
+                StatusCode::FORBIDDEN,
+                "denied",
+                "the resources denied the job",
+            ),
             (true, _) => gpu_unavailable(),
         };
     };
