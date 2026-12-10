@@ -123,7 +123,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: read
     strategy:
       fail-fast: false
       matrix:
@@ -137,14 +136,10 @@ jobs:
             exit 1
           fi
       - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      # A pull request pulls the published base by digest and publishes nothing: the base
-      # recipe of this commit is validated by the gpu-base job, and the sandbox is validated
-      # against the base it will consume.
+      # A pull request pulls the published base anonymously and publishes nothing: no
+      # registry credential reaches job-controlled content. The base recipe of this commit
+      # is validated by the gpu-base job, and the sandbox is validated against the base it
+      # will consume.
       - name: Resolve the published base
         id: base
         run: |
