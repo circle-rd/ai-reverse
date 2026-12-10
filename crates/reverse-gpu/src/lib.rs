@@ -1,4 +1,4 @@
-//! GPU node: shares the GPUs of a team through the relay.
+//! GPU node: shares the machine's GPUs as a resource through the relay.
 
 pub mod config;
 mod events;
@@ -38,7 +38,7 @@ pub enum RunError {
 /// Runs the GPU node until `shutdown` flips to `true`.
 pub async fn run(config: GpuConfig, shutdown: watch::Receiver<bool>) -> Result<(), RunError> {
     let probe_config = (
-        config.team.clone(),
+        config.resource_name.clone(),
         config.max_jobs,
         config.allowed_indexes.clone(),
     );
@@ -74,7 +74,7 @@ pub async fn run(config: GpuConfig, shutdown: watch::Receiver<bool>) -> Result<(
     ));
     let handler = Arc::new(GpuHandler::new(info.clone(), manager, config.max_job_bytes));
     tracing::info!(
-        team = %config.team,
+        resource = %config.resource_name,
         gpus = %gpu_summary(&info),
         max_jobs = config.max_jobs,
         "gpu.starting"

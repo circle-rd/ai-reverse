@@ -32,7 +32,7 @@ pub const AGENT_STATUS_PATH: &str = "/_agent/status";
 /// Path the relay opens through the tunnel to receive model and status changes as a stream.
 pub const AGENT_EVENTS_PATH: &str = "/_agent/events";
 
-/// Path the relay polls through a GPU tunnel to learn the pool and its devices.
+/// Path the relay polls through a GPU tunnel to learn what the node offers.
 pub const GPU_INFO_PATH: &str = "/_agent/gpu";
 
 /// Path the relay opens through a GPU tunnel to submit one job and stream its events.
@@ -46,10 +46,8 @@ pub const GPU_MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 /// Public GPU API prefix on the relay's API listener.
 pub const GPU_API_PREFIX: &str = "/gpu/v1";
-/// `POST /gpu/v1/pools/{team-slug}/jobs`.
-pub const GPU_POOLS_ROUTE_PREFIX: &str = "/gpu/v1/pools/";
-/// Suffix of the submit route after the team slug.
-pub const GPU_JOBS_SUFFIX: &str = "/jobs";
+/// `POST /gpu/v1/jobs`.
+pub const GPU_JOBS_ROUTE: &str = "/gpu/v1/jobs";
 /// `DELETE /gpu/v1/jobs/{lease-id}`.
 pub const GPU_CANCEL_ROUTE_PREFIX: &str = "/gpu/v1/jobs/";
 
@@ -62,22 +60,50 @@ pub enum TunnelKind {
     Gpu,
 }
 
-/// A team slug, the GPU pool locator grammar.
+/// The `gpu://auto` locator routes the job to any resource the caller may use.
+pub const GPU_AUTO_URI: &str = "gpu://auto";
+
+/// A node name: lowercase slug, at most 63 bytes.
 #[must_use]
-pub fn valid_pool_slug(slug: &str) -> bool {
-    let mut bytes = slug.bytes();
+pub fn valid_resource_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
     let Some(first) = bytes.next() else {
         return false;
     };
-    slug.len() <= 63
+    name.len() <= 63
         && (first.is_ascii_lowercase() || first.is_ascii_digit())
         && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// A `gpu://u-<user>/<name>` resource locator.
+#[must_use]
+pub fn valid_gpu_resource_uri(uri: &str) -> bool {
+    let Some(locator) = uri.strip_prefix("gpu://") else {
+        return false;
+    };
+    let Some((user, name)) = locator.split_once('/') else {
+        return false;
+    };
+    let Some(username) = user.strip_prefix("u-") else {
+        return false;
+    };
+    !username.is_empty()
+        && username.len() <= 63
+        && username
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        && valid_resource_name(name)
 }
 
 /// The public form of a job request: the relay adds the lease and the devices.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GpuJobSubmission {
+    /// A `gpu://<resource>` URI, or `gpu://auto` to let the relay pick.
+    pub resource: String,
+    /// Routing scope for `gpu://auto`: `mine` (default), `worldwide` or `org:<id>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
     /// Function source to execute.
     pub code: String,
     /// Base64 (URL-safe, unpadded) safe codec of `(args, kwargs)`.
@@ -368,12 +394,12 @@ pub fn default_python_versions() -> Vec<PythonVersion> {
     vec![PythonVersion::Py312]
 }
 
-/// The pool a GPU node serves, served at [`GPU_INFO_PATH`].
+/// The resource a GPU node serves, served at [`GPU_INFO_PATH`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GpuInfo {
-    /// Team slug the node attached to.
-    pub team_slug: String,
+    /// Node name chosen at enrolment; the relay maps it to the resource URI.
+    pub resource_name: String,
     /// Devices this node offers.
     pub gpus: Vec<GpuDevice>,
     /// Concurrent jobs the node accepts.
@@ -928,7 +954,7 @@ mod tests {
     #[test]
     fn gpu_info_round_trips_in_camel_case() {
         let info = GpuInfo {
-            team_slug: "team-a".to_owned(),
+            resource_name: "rig-a".to_owned(),
             gpus: vec![GpuDevice {
                 index: 0,
                 name: "NVIDIA GB10".to_owned(),
@@ -940,7 +966,7 @@ mod tests {
         let json = serde_json::to_string(&info).unwrap();
         assert_eq!(
             json,
-            r#"{"teamSlug":"team-a","gpus":[{"index":0,"name":"NVIDIA GB10","vramMb":122880}],"maxJobs":2,"pythonVersions":["3.14"]}"#
+            r#"{"resourceName":"rig-a","gpus":[{"index":0,"name":"NVIDIA GB10","vramMb":122880}],"maxJobs":2,"pythonVersions":["3.14"]}"#
         );
         assert_eq!(serde_json::from_str::<GpuInfo>(&json).unwrap(), info);
     }
@@ -1018,20 +1044,22 @@ mod tests {
     fn python_runtimes_round_trip_and_legacy_payloads_default_to_312() {
         assert_eq!("3.14".parse::<PythonVersion>(), Ok(PythonVersion::Py314));
         assert!("3.11".parse::<PythonVersion>().is_err());
-        let info: GpuInfo = serde_json::from_str(r#"{"teamSlug":"team-a","gpus":[],"maxJobs":1}"#)
-            .expect("legacy info");
+        let info: GpuInfo =
+            serde_json::from_str(r#"{"resourceName":"rig-a","gpus":[],"maxJobs":1}"#)
+                .expect("info");
         assert_eq!(info.python_versions, vec![PythonVersion::Py312]);
         let info = GpuInfo {
-            team_slug: "team-a".to_owned(),
+            resource_name: "rig-a".to_owned(),
             gpus: Vec::new(),
             max_jobs: 1,
             python_versions: vec![PythonVersion::Py314],
         };
         let json = serde_json::to_string(&info).expect("info json");
         assert!(json.contains("\"pythonVersions\":[\"3.14\"]"));
-        let submission: GpuJobSubmission =
-            serde_json::from_str(r#"{"code":"return 1","args":"","gpus":1}"#)
-                .expect("legacy submission");
+        let submission: GpuJobSubmission = serde_json::from_str(
+            r#"{"resource":"gpu://u-alice/rig","code":"return 1","args":"","gpus":1}"#,
+        )
+        .expect("legacy submission");
         assert_eq!(submission.python_version, None);
     }
 }

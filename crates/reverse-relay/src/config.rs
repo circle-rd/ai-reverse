@@ -48,6 +48,11 @@ pub struct GpuConfig {
 pub struct InventoryConfig {
     /// The receiver's endpoint.
     pub url: String,
+    /// Endpoint receiving finished-job usage events; defaults to the inventory URL with the
+    /// last path segment replaced by `usage`.
+    pub usage_url: String,
+    /// Where GPU usage events are spooled while the receiver is down.
+    pub usage_spool: std::path::PathBuf,
     /// Shared secret that signs each push.
     pub secret: SecretString,
     /// Names this relay in the receiver's records.
@@ -328,12 +333,34 @@ fn inventory_config<F: Fn(&str) -> Option<String>>(
             "expected 1 to 63 lowercase letters, digits or dashes",
         ));
     }
+    let parsed = parse_https_url("RELAY_INVENTORY_URL", &url)?;
+    let usage_url = match env.optional("RELAY_USAGE_URL")? {
+        Some(value) => parse_https_url("RELAY_USAGE_URL", &value)?,
+        None => derive_usage_url(&parsed)?,
+    };
+    let usage_spool = env
+        .optional("RELAY_GPU_USAGE_SPOOL")?
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("reverse-relay-gpu-usage.ndjson"));
     Ok(Some(InventoryConfig {
-        url: parse_https_url("RELAY_INVENTORY_URL", &url)?,
+        url: parsed,
+        usage_url,
+        usage_spool,
         secret: env.required_secret("RELAY_INVENTORY_SECRET")?,
         relay_id,
         interval: env.duration_secs("RELAY_INVENTORY_INTERVAL_SECS", 15)?,
     }))
+}
+
+/// Points the usage receiver at the inventory receiver's sibling `usage` path.
+fn derive_usage_url(inventory_url: &str) -> Result<String, ConfigError> {
+    let url = Url::parse(inventory_url)
+        .map_err(|_| ConfigError::invalid("RELAY_INVENTORY_URL", "not a valid URL"))?;
+    let path = url.path().trim_end_matches('/').to_owned();
+    let base = path.rfind('/').map(|i| &path[..i]).unwrap_or("");
+    let mut derived = url.clone();
+    derived.set_path(&format!("{base}/usage"));
+    Ok(derived.to_string())
 }
 
 fn socket_addr<F: Fn(&str) -> Option<String>>(
@@ -634,6 +661,10 @@ mod tests {
         assert_eq!(
             inventory.url,
             "https://raiversed.example.com/webhooks/relay/inventory"
+        );
+        assert_eq!(
+            inventory.usage_url,
+            "https://raiversed.example.com/webhooks/relay/usage"
         );
         assert_eq!(inventory.relay_id, "relay-eu-1");
         assert_eq!(inventory.interval, Duration::from_secs(15));

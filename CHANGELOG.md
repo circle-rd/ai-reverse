@@ -5,6 +5,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** GPU resources are no longer tied to teams. `gpu://<team-slug>`
+  is gone; a node is a resource `gpu://u-<user>/<name>` where the name comes
+  from `GPU_NAME` (or `<hostname>-<random>` by default). `GPU_TEAM` is removed
+  from `reverse-gpu`; `deploy-gpu.sh` takes `--name` instead of `--team`.
+  Sharing is handled by grants on the resource in auth-service, exactly like
+  models; pricing and the device cap are per resource.
+- Relay: the job API is now `POST /gpu/v1/jobs` with the resource in the body
+  (`resource`, plus optional `context`: `mine` (default), `worldwide` or
+  `org:<id>`). `gpu://auto` routes to the cheapest online resource the caller is
+  allowed to use; an unusable/absent grant answers `403 no_accessible_gpu`, no
+  capacity answers `503 gpu_unavailable`. Explicit resources answer as before.
+  `GpuApiState`/errors: `pool_busy` → `resource_busy`, `pool_unavailable` →
+  `resource_unavailable`, `gpus_exceed_pool_limit` → `gpus_exceed_resource_limit`.
+- Relay: the provider usage record is no longer posted to auth-service. Each
+  finished job now emits a signed usage event to raiversed
+  (`POST <usage URL>`; the inventory URL with its last path segment replaced by
+  `usage`, or `RELAY_USAGE_URL`) carrying `leaseId`, `resourceUri`, `nodeId`,
+  `gpus`, `startedAtMs`, `endedAtMs`, `billedSeconds` and `costUsd`. Delivery is
+  retried and spooled to `RELAY_GPU_USAGE_SPOOL` (default: system temp dir,
+  1 MiB cap). Wallet debits are unchanged and now carry
+  `metadata {kind, resource, gpuSeconds, gpus}`.
+- The inventory answer carries per-resource settings (`gpuSettings[].resourceUri`)
+  and nodes report `resourceName`/`resourceUri`; settings are keyed and validated
+  per resource.
+- auth-service is not required for GPU metering; it only authorizes the resource
+  URI and debits the wallet as before.
+
 ### Fixed
 
 - `reverse-gpu`: a job killed by its timeout no longer leaves the sandbox

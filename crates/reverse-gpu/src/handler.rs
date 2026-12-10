@@ -206,7 +206,7 @@ mod tests {
 
     fn info() -> Arc<GpuInfo> {
         Arc::new(GpuInfo {
-            team_slug: "team-a".to_owned(),
+            resource_name: "rig-a".to_owned(),
             gpus: vec![GpuDevice {
                 index: 0,
                 name: "Fake".to_owned(),

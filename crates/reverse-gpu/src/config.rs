@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use reverse_agent::node::{AuthSettings, NodeConfig};
 use reverse_core::config::{BaseUrl, ConfigError, Env};
-use reverse_core::wire::{GPU_MAX_ARGS_BYTES, PythonVersion, valid_pool_slug};
+use reverse_core::wire::{GPU_MAX_ARGS_BYTES, PythonVersion, valid_resource_name};
 
 const DEFAULT_MAX_JOBS: u32 = 2;
 const DEFAULT_MAX_CODE_BYTES: usize = 4 * 1024 * 1024;
@@ -34,8 +34,8 @@ pub enum RuntimeKind {
 /// Everything the GPU node needs, validated at startup.
 #[derive(Debug)]
 pub struct GpuConfig {
-    /// Team (organization slug) whose pool this node joins.
-    pub team: String,
+    /// Node name; the relay maps it to the `gpu://u-<user>/<name>` resource.
+    pub resource_name: String,
     /// Concurrent jobs accepted.
     pub max_jobs: u32,
     /// Sandbox images by Python runtime, each pinned by digest.
@@ -79,13 +79,19 @@ impl GpuConfig {
             }
         }
 
-        let team = env.required("GPU_TEAM")?;
-        if !valid_slug(&team) {
-            return Err(ConfigError::invalid(
-                "GPU_TEAM",
-                "expected a lowercase team slug (a-z0-9 and '-')",
-            ));
-        }
+        let resource_name = match env.optional("GPU_NAME")? {
+            Some(raw) => {
+                let name = raw.trim().to_ascii_lowercase();
+                if !valid_resource_name(&name) {
+                    return Err(ConfigError::invalid(
+                        "GPU_NAME",
+                        "expected 1 to 63 lowercase letters, digits or dashes, starting with a letter or digit",
+                    ));
+                }
+                name
+            }
+            None => default_resource_name(),
+        };
 
         let client_id = env
             .optional("GPU_AUTH_CLIENT_ID")?
@@ -215,7 +221,7 @@ impl GpuConfig {
         }
 
         let config = Self {
-            team,
+            resource_name,
             max_jobs,
             images,
             default_python,
@@ -283,10 +289,46 @@ impl GpuConfig {
     }
 }
 
-/// A team slug: exactly the GPU pool locator grammar.
-#[must_use]
-pub fn valid_slug(slug: &str) -> bool {
-    valid_pool_slug(slug)
+/// The default node name: `<hostname-slug>-<4 hex>`, unique per enrolment.
+fn default_resource_name() -> String {
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .unwrap_or_default();
+    let slug = slugify(&host);
+    let slug = if slug.is_empty() {
+        "node".to_owned()
+    } else {
+        slug
+    };
+    let mut random = [0_u8; 2];
+    let _ = getrandom::fill(&mut random);
+    format!("{slug}-{:02x}{:02x}", random[0], random[1])
+}
+
+fn slugify(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(32));
+    let mut last_dash = true; // trim leading dashes
+    for byte in raw.bytes().take(64) {
+        let lower = byte.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            out.push(char::from(lower));
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    while out.len() > 32 {
+        out.pop();
+    }
+    out
 }
 
 /// Whether `image` carries an immutable `@sha256:` digest.
@@ -365,7 +407,7 @@ mod tests {
     const BASE: [(&str, &str); 5] = [
         ("GPU_RELAY_URL", "http://127.0.0.1:8443"),
         ("GPU_AUTH_ISSUER", "http://127.0.0.1:9000"),
-        ("GPU_TEAM", "team-a"),
+        ("GPU_NAME", "rig-a"),
         (
             "GPU_IMAGE",
             "ghcr.io/circle-rd/jupyverse-gpu@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -385,7 +427,7 @@ mod tests {
     #[test]
     fn loads_a_minimal_loopback_setup() {
         let cfg = load(&[]).unwrap();
-        assert_eq!(cfg.team, "team-a");
+        assert_eq!(cfg.resource_name, "rig-a");
         assert_eq!(cfg.node.auth.scope, DEFAULT_SCOPE);
         assert_eq!(cfg.node.auth.label, "reverse-gpu");
         assert_eq!(cfg.allowed_indexes, vec![0]);
@@ -394,13 +436,22 @@ mod tests {
     }
 
     #[test]
-    fn the_team_slug_matches_the_pool_locator_grammar() {
-        assert!(valid_slug("team-a"));
-        assert!(valid_slug("a"));
-        for bad in ["", "-team", "Team-a", "team_a", "team/a", &"a".repeat(64)] {
-            assert!(!valid_slug(bad), "{bad}");
+    fn the_resource_name_matches_the_resource_name_grammar() {
+        assert!(valid_resource_name("rig"));
+        assert!(valid_resource_name("r1"));
+        for bad in ["", "-rig", "Rig", "r_ig", "rig/a", &"a".repeat(64)] {
+            assert!(!valid_resource_name(bad), "{bad}");
         }
-        assert!(load(&[("GPU_TEAM", "Team-a")]).is_err());
+        assert!(load(&[("GPU_NAME", "rig-1")]).is_ok());
+        assert!(load(&[("GPU_NAME", "Rig_1")]).is_err());
+    }
+
+    #[test]
+    fn the_default_resource_name_is_unique_and_valid() {
+        let a = default_resource_name();
+        let b = default_resource_name();
+        assert_ne!(a, b);
+        assert!(valid_resource_name(&a), "{a}");
     }
 
     #[test]

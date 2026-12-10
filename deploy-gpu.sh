@@ -6,7 +6,7 @@
 #
 #   curl -fsSL https://github.com/circle-rd/ai-reverse/releases/latest/download/deploy-gpu.sh -o deploy-gpu.sh
 #   chmod +x deploy-gpu.sh
-#   ./deploy-gpu.sh --team my-team
+#   ./deploy-gpu.sh --name my-rig
 #
 set -euo pipefail
 umask 077
@@ -26,7 +26,7 @@ readonly DEFAULT_SCOPE="openid profile offline_access gpu:serve"
 readonly MIN_DOCKER="27.0.0"
 readonly MIN_COMPOSE="2.20.0"
 
-GPU_TEAM="${GPU_TEAM:-}"
+GPU_NAME="${GPU_NAME:-}"
 NODE_IMAGE="${GPU_NODE_IMAGE:-$DEFAULT_NODE_IMAGE}"
 SANDBOX_VERSIONS="$DEFAULT_SANDBOX_VERSIONS"
 declare -A SANDBOX_IMAGE_OVERRIDES=()
@@ -55,9 +55,9 @@ usage() {
     cat <<EOF
 $SCRIPT_NAME - deploy the RAIVERSED reverse-gpu node on one machine
 
-Usage: $SCRIPT_NAME --team SLUG [options]
+Usage: $SCRIPT_NAME [--name NAME] [options]
 
-  --team SLUG            team (organization) slug to advertise for (required)
+  --name NAME            resource name (default: <hostname>-<random>)
   --image IMAGE          node image (default: $DEFAULT_NODE_IMAGE)
   --sandbox-images LIST  comma-separated Python runtimes to install (default: $DEFAULT_SANDBOX_VERSIONS)
   --sandbox-image V=IMG  override the image for one runtime, repeatable (V in 3.12,3.13,3.14)
@@ -80,13 +80,13 @@ Usage: $SCRIPT_NAME --team SLUG [options]
   --dry-run              show what would be done, change nothing
   -h, --help             this help
 
-Environment: GPU_TEAM, GPU_NODE_IMAGE, sudo rights for system packages.
+Environment: GPU_NAME, GPU_NODE_IMAGE, sudo rights for system packages.
 EOF
 }
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --team) GPU_TEAM="${2:?--team needs a value}"; shift ;;
+        --name) GPU_NAME="${2:?--name needs a value}"; shift ;;
         --image) NODE_IMAGE="${2:?--image needs a value}"; shift ;;
         --sandbox-images) SANDBOX_VERSIONS="${2:?--sandbox-images needs a value}"; shift ;;
         --sandbox-image)
@@ -120,9 +120,12 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-case "$GPU_TEAM" in
-    ''|*[!a-z0-9-]*|-*|*-) die "--team must be a lowercase slug (e.g. my-team)" ;;
-esac
+if [ -n "$GPU_NAME" ]; then
+    case "$GPU_NAME" in
+        *[!a-z0-9-]*|-*|*-) die "--name must be 1-63 lowercase letters, digits or dashes, starting with a letter or digit" ;;
+    esac
+    [ "${#GPU_NAME}" -le 63 ] || die "--name must be at most 63 characters"
+fi
 case "$ALLOWED_INDEXES" in
     ''|*[!0-9,]*) die "--indexes must be a comma-separated list of NVIDIA indexes" ;;
 esac
@@ -230,7 +233,7 @@ if [[ "$ALLOWED_INDEXES" == *,* ]]; then PRIMARY_INDEX="${ALLOWED_INDEXES%%,*}";
 [ -n "${PRIMARY_INDEX:-}" ] || PRIMARY_INDEX="${ALLOWED_INDEXES%%,*}"
 
 if [ "$DRY_RUN" -eq 1 ]; then
-    log "dry run: would install packages and configure CDI/Docker for user $TARGET_USER, write $INSTALL_DIR and start reverse-gpu for team '$GPU_TEAM' with Python $SANDBOX_VERSIONS (default $DEFAULT_PYTHON)"
+    log "dry run: would install packages and configure CDI/Docker for user $TARGET_USER, write $INSTALL_DIR and start reverse-gpu (resource name '${GPU_NAME:-<generated>}') with Python $SANDBOX_VERSIONS (default $DEFAULT_PYTHON)"
     exit 0
 fi
 
@@ -459,8 +462,11 @@ done
 } > "$INSTALL_DIR/compose.yml"
 chmod 644 "$INSTALL_DIR/compose.yml"
 
-cat > "$INSTALL_DIR/.env" <<EOF
-GPU_TEAM=$GPU_TEAM
+: > "$INSTALL_DIR/.env"
+if [ -n "$GPU_NAME" ]; then
+    printf 'GPU_NAME=%s\n' "$GPU_NAME" >> "$INSTALL_DIR/.env"
+fi
+cat >> "$INSTALL_DIR/.env" <<EOF
 GPU_RELAY_URL=$RELAY
 GPU_AUTH_ISSUER=$ISSUER
 GPU_AUTH_CLIENT_ID=$CLIENT_ID

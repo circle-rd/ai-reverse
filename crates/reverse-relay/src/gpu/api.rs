@@ -1,4 +1,4 @@
-//! The public GPU job surface: `POST /gpu/v1/pools/{slug}/jobs` and cancels.
+//! The public GPU job surface: `POST /gpu/v1/jobs` and cancels.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -12,8 +12,8 @@ use hyper::body::Incoming;
 use reverse_core::body::{BodyError, ProxyBody, empty, full};
 use reverse_core::forward::error_response;
 use reverse_core::wire::{
-    GPU_CANCEL_ROUTE_PREFIX, GPU_JOBS_PATH, GPU_JOBS_SUFFIX, GPU_POOLS_ROUTE_PREFIX, GpuJobRequest,
-    GpuJobSubmission, TUNNEL_AUTHORITY, X_RAIVERSED_PYTHON, valid_pool_slug,
+    GPU_AUTO_URI, GPU_CANCEL_ROUTE_PREFIX, GPU_JOBS_PATH, GPU_JOBS_ROUTE, GpuJobRequest,
+    GpuJobSubmission, TUNNEL_AUTHORITY, X_RAIVERSED_PYTHON, valid_gpu_resource_uri,
 };
 use tokio::sync::mpsc;
 
@@ -21,6 +21,7 @@ use crate::auth::AuthState;
 use crate::gpu::authz::MachineClient;
 use crate::gpu::billing;
 use crate::gpu::registry::{AcquireError, GpuAsk, GpuLimits, GpuRegistry};
+use crate::usage::UsageReporter;
 
 const MAX_GPUS_PER_JOB: u32 = 8;
 const DEFAULT_TIMEOUT_SECS: u64 = 300;
@@ -51,6 +52,8 @@ pub struct GpuApiState {
     pub body_timeout: Duration,
     /// Top-up page, included in a 402 answer.
     pub topup_url: Option<String>,
+    /// Reports finished jobs to the application that bills them.
+    pub usage: Arc<UsageReporter>,
 }
 
 /// Routes a GPU request; `None` when the path is not the GPU API.
@@ -60,11 +63,8 @@ pub async fn handle(
 ) -> Option<Result<Response<ProxyBody>, Infallible>> {
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
-    let response = if method == Method::POST {
-        match pool_of(&path) {
-            Some(pool) => submit(request, state, pool).await,
-            None => not_found(),
-        }
+    let response = if method == Method::POST && path == GPU_JOBS_ROUTE {
+        submit(request, state).await
     } else if method == Method::DELETE {
         match lease_of(&path) {
             Some(lease) => cancel(request, state, lease).await,
@@ -76,11 +76,7 @@ pub async fn handle(
     Some(Ok(response))
 }
 
-async fn submit(
-    request: Request<Incoming>,
-    state: Arc<GpuApiState>,
-    pool: &str,
-) -> Response<ProxyBody> {
+async fn submit(request: Request<Incoming>, state: Arc<GpuApiState>) -> Response<ProxyBody> {
     let (consumer, token) = match state
         .auth
         .authenticate_consumer(request.headers(), &state.scope)
@@ -88,7 +84,7 @@ async fn submit(
     {
         Ok(identity) => identity,
         Err(error) => {
-            tracing::info!(%error, pool, "gpu.consumer_rejected");
+            tracing::info!(%error, "gpu.consumer_rejected");
             return unauthorized();
         }
     };
@@ -131,11 +127,15 @@ async fn submit(
             "gpus must be between 1 and 8",
         );
     }
-    if submission.gpus > state.registry.max_gpus(pool) {
+    let resource = match resolve_resource(&state, &token, &submission).await {
+        Ok(resource) => resource,
+        Err(response) => return response,
+    };
+    if submission.gpus > state.registry.max_gpus(&resource) {
         return error_response(
             StatusCode::BAD_REQUEST,
-            "gpus_exceed_pool_limit",
-            "the pool owner allows fewer GPUs per job",
+            "gpus_exceed_resource_limit",
+            "the resource owner allows fewer GPUs per job",
         );
     }
     let timeout = submission
@@ -143,24 +143,28 @@ async fn submit(
         .unwrap_or(DEFAULT_TIMEOUT_SECS)
         .clamp(1, state.lease_cap.as_secs());
 
-    let decision = match state.machine.authorize(&token, pool).await {
+    let decision = match state.machine.authorize(&token, &resource).await {
         Ok(decision) => decision,
         Err(error) => {
-            tracing::warn!(%error, pool, "gpu.authorize_failed");
+            tracing::warn!(%error, resource = %resource, "gpu.authorize_failed");
             return error_response(
                 StatusCode::BAD_GATEWAY,
                 "authorization_unavailable",
-                "the pool could not be checked",
+                "the resource could not be checked",
             );
         }
     };
     if decision.decision != "allow" {
-        return error_response(StatusCode::FORBIDDEN, "denied", "the pool denied the job");
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "denied",
+            "the resource denied the job",
+        );
     }
     let wallet = match state.machine.wallet(&consumer.sub).await {
         Ok(wallet) => wallet,
         Err(error) => {
-            tracing::warn!(%error, pool, "gpu.wallet_unavailable");
+            tracing::warn!(%error, resource = %resource, "gpu.wallet_unavailable");
             return error_response(
                 StatusCode::BAD_GATEWAY,
                 "wallet_unavailable",
@@ -182,7 +186,7 @@ async fn submit(
     let route = match state
         .registry
         .acquire_with_python(
-            pool,
+            &resource,
             GpuAsk {
                 gpus: submission.gpus,
                 python: submission.python_version,
@@ -195,13 +199,15 @@ async fn submit(
         .await
     {
         Ok(route) => route,
-        Err(AcquireError::UnknownPool | AcquireError::Full) => return pool_unavailable(),
-        Err(AcquireError::PythonUnavailable) => return python_unavailable(&state, pool),
+        Err(AcquireError::UnknownResource | AcquireError::Full) => return resource_unavailable(),
+        Err(AcquireError::PythonUnavailable) => {
+            return python_unavailable(&state, &resource);
+        }
         Err(AcquireError::QueueFull | AcquireError::PerUserLimit | AcquireError::TooManyGpus) => {
             return error_response(
                 StatusCode::TOO_MANY_REQUESTS,
-                "pool_busy",
-                "the pool has no capacity for this caller now",
+                "resource_busy",
+                "the resource has no capacity for this caller now",
             );
         }
     };
@@ -252,7 +258,7 @@ async fn submit(
         Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {
             // The node may have started the sandbox before the failure; do not
             // leak it onto the GPUs, release the lease once the node stops it.
-            tracing::warn!(pool, %lease_id, "gpu.node_submit_failed");
+            tracing::warn!(resource = %resource, %lease_id, "gpu.node_submit_failed");
             let _ = billing::send_cancel(&route.sender, &lease_id).await;
             return error_response(
                 StatusCode::BAD_GATEWAY,
@@ -265,22 +271,16 @@ async fn submit(
     let (stop, stopped) = mpsc::channel(1);
     let streaming = finishing(response.into_body(), stop);
     let Some(application_slug) = decision.application_slug.clone() else {
-        tracing::error!(pool, %lease_id, "gpu.authorize_allow_without_application");
+        tracing::error!(resource = %resource, %lease_id, "gpu.authorize_allow_without_application");
         return error_response(
             StatusCode::BAD_GATEWAY,
             "authorization_unavailable",
-            "the pool could not be checked",
+            "the resource could not be checked",
         );
     };
     let price = state
         .registry
-        .price(
-            decision
-                .resource_uri
-                .as_deref()
-                .and_then(pool_of_uri)
-                .unwrap_or_default(),
-        )
+        .price(&resource)
         .and_then(|raw| raw.parse::<f64>().ok())
         .filter(|price| *price > 0.0);
     let plan = billing::BillingPlan {
@@ -289,14 +289,19 @@ async fn submit(
         application_slug,
         decision: decision.clone(),
         lease_id: lease_id.clone(),
-        provider_sub: route.node_owner_sub.clone(),
+        node_id: route.node_id.clone(),
         gpus: job.gpus as usize,
         route,
         price,
         billing_tick: state.billing_tick,
+        usage: state.usage.clone(),
+        started_at_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0),
     };
     tokio::spawn(billing::billing(plan, stopped));
-    tracing::info!(pool, %lease_id, user = %consumer.sub, gpus = job.gpus, "gpu.job_started");
+    tracing::info!(resource = %resource, %lease_id, user = %consumer.sub, gpus = job.gpus, "gpu.job_started");
 
     let mut answer = Response::new(streaming);
     answer.headers_mut().insert(
@@ -364,16 +369,82 @@ fn finishing(body: Incoming, stop: mpsc::Sender<()>) -> ProxyBody {
     StreamBody::new(frames).boxed_unsync()
 }
 
-fn pool_of(path: &str) -> Option<&str> {
-    let pool = path
-        .strip_prefix(GPU_POOLS_ROUTE_PREFIX)?
-        .strip_suffix(GPU_JOBS_SUFFIX)?;
-    valid_pool_slug(pool).then_some(pool)
+/// Validates the `context` field of a GPU job: `mine` (default), `worldwide`, or `org:<id>`.
+fn context_pool(context: Option<&str>) -> Result<Option<&str>, ()> {
+    match context {
+        None | Some("mine") => Ok(Some("@user")),
+        Some("worldwide") => Ok(None),
+        Some(value) => match value.strip_prefix("org:") {
+            Some(id)
+                if !id.is_empty()
+                    && id.len() <= 128
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') =>
+            {
+                Ok(Some(id))
+            }
+            _ => Err(()),
+        },
+    }
 }
 
-fn pool_of_uri(uri: &str) -> Option<&str> {
-    uri.strip_prefix("gpu://")
-        .filter(|slug| valid_pool_slug(slug))
+/// Picks the concrete resource for a job: explicit URI as-is, or the cheapest
+/// accessible online resource for `gpu://auto`.
+async fn resolve_resource(
+    state: &GpuApiState,
+    token: &str,
+    submission: &GpuJobSubmission,
+) -> Result<String, Response<ProxyBody>> {
+    if submission.resource != GPU_AUTO_URI {
+        if valid_gpu_resource_uri(&submission.resource) {
+            return Ok(submission.resource.clone());
+        }
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_resource",
+            "the resource must be a gpu://u-<user>/<name> URI or gpu://auto",
+        ));
+    }
+    let pool_filter = match context_pool(submission.context.as_deref()) {
+        Ok(pool) => pool,
+        Err(()) => {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_context",
+                "context must be 'mine', 'worldwide' or 'org:<id>'",
+            ));
+        }
+    };
+    let candidates = match state.machine.accessible_resources(token, pool_filter).await {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            tracing::warn!(%error, "gpu.accessible_resources_failed");
+            return Err(error_response(
+                StatusCode::BAD_GATEWAY,
+                "authorization_unavailable",
+                "the caller's resources could not be listed",
+            ));
+        }
+    };
+    if candidates.is_empty() {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "no_accessible_gpu",
+            "no GPU resource is shared with you in this context",
+        ));
+    }
+    match state
+        .registry
+        .pick_auto(&candidates, submission.gpus, submission.python_version)
+    {
+        Some(uri) => Ok(uri),
+        None => Err(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gpu_unavailable",
+            "no accessible GPU resource has capacity right now",
+        )),
+    }
 }
 
 fn lease_of(path: &str) -> Option<&str> {
@@ -422,11 +493,11 @@ fn insufficient(state: &GpuApiState, balance: &str) -> Response<ProxyBody> {
     response
 }
 
-fn pool_unavailable() -> Response<ProxyBody> {
+fn resource_unavailable() -> Response<ProxyBody> {
     let mut response = error_response(
         StatusCode::SERVICE_UNAVAILABLE,
-        "pool_unavailable",
-        "no GPU node is connected to this pool",
+        "resource_unavailable",
+        "no GPU node is connected to this resource",
     );
     response
         .headers_mut()
@@ -434,14 +505,14 @@ fn pool_unavailable() -> Response<ProxyBody> {
     response
 }
 
-fn python_unavailable(state: &GpuApiState, pool: &str) -> Response<ProxyBody> {
-    let available = state.registry.available_python_versions(pool);
+fn python_unavailable(state: &GpuApiState, resource: &str) -> Response<ProxyBody> {
+    let available = state.registry.available_python_versions(resource);
     let versions: Vec<&str> = available.iter().map(|version| version.as_str()).collect();
     let message = if versions.is_empty() {
-        "the pool does not offer any Python runtime".to_owned()
+        "the resource does not offer any Python runtime".to_owned()
     } else {
         format!(
-            "the pool does not offer this Python runtime; available: {}",
+            "the resource does not offer this Python runtime; available: {}",
             versions.join(", ")
         )
     };
@@ -472,11 +543,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_pool_route_is_exactly_pools_slug_jobs() {
-        assert_eq!(pool_of("/gpu/v1/pools/team-a/jobs"), Some("team-a"));
-        assert_eq!(pool_of("/gpu/v1/pools/Team-a/jobs"), None);
-        assert_eq!(pool_of("/gpu/v1/pools/team-a"), None);
-        assert_eq!(pool_of("/gpu/v1/pools//jobs"), None);
+    fn the_submit_route_is_exactly_jobs() {
+        assert_eq!(GPU_JOBS_ROUTE, "/gpu/v1/jobs");
     }
 
     #[test]
@@ -487,9 +555,16 @@ mod tests {
     }
 
     #[test]
-    fn a_pool_uri_yields_the_team_slug() {
-        assert_eq!(pool_of_uri("gpu://team-a"), Some("team-a"));
-        assert_eq!(pool_of_uri("llm://team-a"), None);
+    fn the_context_accepts_the_chat_contexts() {
+        assert_eq!(context_pool(None), Ok(Some("@user")));
+        assert_eq!(context_pool(Some("mine")), Ok(Some("@user")));
+        assert_eq!(context_pool(Some("worldwide")), Ok(None));
+        assert_eq!(context_pool(Some("org:acme")), Ok(Some("acme")));
+        assert_eq!(context_pool(Some("org:a_b-c-1")), Ok(Some("a_b-c-1")));
+        assert!(context_pool(Some("org:")).is_err());
+        assert!(context_pool(Some("org:a b")).is_err());
+        assert!(context_pool(Some("org:../etc")).is_err());
+        assert!(context_pool(Some("weird")).is_err());
     }
 
     #[test]

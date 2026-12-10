@@ -140,15 +140,15 @@ pub struct InventoryAnswer {
     pub gpu_settings: Option<Vec<GpuSettings>>,
 }
 
-/// What a team charges for its pool.
+/// What a resource owner charges for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GpuSettings {
-    /// Team slug; the pool is `gpu://<team-slug>`.
-    pub team_slug: String,
+    /// `gpu://u-<user>/<name>` this price applies to.
+    pub resource_uri: String,
     /// Dollars per GPU-hour, as the owner typed it.
     pub price_usd_per_gpu_hour: Price,
-    /// Devices one job may request from this pool.
+    /// Devices one job may request from this resource.
     #[serde(default = "default_max_gpus")]
     pub max_gpus: u32,
 }
@@ -177,8 +177,10 @@ pub struct InventoryGpuNode {
     pub node_id: String,
     /// Owner of the device-flow credential.
     pub owner_sub: String,
-    /// Team whose pool it joined.
-    pub team_slug: String,
+    /// Node name chosen at enrolment.
+    pub resource_name: String,
+    /// The `gpu://u-<user>/<name>` resource the node serves.
+    pub resource_uri: String,
     /// Devices it offers.
     pub gpus: Vec<GpuDevice>,
     /// Concurrent jobs it accepts.
@@ -268,14 +270,13 @@ mod tests {
 
     #[test]
     fn gpu_settings_default_max_gpus_and_round_trip_in_camel_case() {
-        let json =
-            r#"{"settings":[],"gpuSettings":[{"teamSlug":"team-a","priceUsdPerGpuHour":"0.50"}]}"#;
+        let json = r#"{"settings":[],"gpuSettings":[{"resourceUri":"gpu://u-a/rig","priceUsdPerGpuHour":"0.50"}]}"#;
         let answer: InventoryAnswer = serde_json::from_str(json).unwrap();
         let gpu = &answer.gpu_settings.as_ref().unwrap()[0];
         assert_eq!(gpu.max_gpus, 8);
         let out = serde_json::to_string(answer.gpu_settings.as_ref().unwrap()).unwrap();
         assert!(out.contains("\"maxGpus\":8"));
-        assert!(out.contains("\"teamSlug\":\"team-a\""));
+        assert!(out.contains("\"resourceUri\":\"gpu://u-a/rig\""));
         assert!(out.contains("\"priceUsdPerGpuHour\":\"0.50\""));
     }
 
@@ -306,7 +307,8 @@ mod tests {
             gpu_nodes: vec![InventoryGpuNode {
                 node_id: "node-1".to_owned(),
                 owner_sub: "owner".to_owned(),
-                team_slug: "team-a".to_owned(),
+                resource_name: "rig-a".to_owned(),
+                resource_uri: "gpu://u-a/rig-a".to_owned(),
                 gpus: vec![GpuDevice {
                     index: 0,
                     name: "GPU".to_owned(),
@@ -325,14 +327,14 @@ mod tests {
         assert!(out.contains("\"gpuNodes\""));
         assert!(out.contains("\"maxJobs\":2"));
         assert!(out.contains("\"leaseId\":\"lease-1\""));
-        assert!(out.contains("\"teamSlug\":\"team-a\""));
+        assert!(out.contains("\"resourceUri\":\"gpu://u-a/rig-a\""));
         let decoded: InventorySnapshot = serde_json::from_str(&out).unwrap();
         assert_eq!(decoded, snapshot);
     }
 
     #[test]
     fn an_old_relay_node_defaults_to_python_312() {
-        let json = r#"{"nodeId":"node-1","ownerSub":"owner","teamSlug":"team-a","gpus":[],"maxJobs":1,"leases":[]}"#;
+        let json = r#"{"nodeId":"node-1","ownerSub":"owner","resourceName":"rig-a","resourceUri":"gpu://u-a/rig-a","gpus":[],"maxJobs":1,"leases":[]}"#;
         let node: InventoryGpuNode = serde_json::from_str(json).unwrap();
         assert_eq!(node.python_versions, vec![PythonVersion::Py312]);
     }

@@ -14,6 +14,7 @@ pub mod reconcile;
 pub mod registry;
 pub mod server;
 pub mod tunnel_server;
+pub mod usage;
 pub mod watcher;
 
 use std::net::SocketAddr;
@@ -39,6 +40,7 @@ use crate::litellm::LiteLlm;
 use crate::reconcile::Timing;
 use crate::registry::Registry;
 use crate::tunnel_server::TunnelState;
+use crate::usage::UsageReporter;
 
 /// A relay with its listeners bound, ready to serve.
 pub struct Relay {
@@ -48,6 +50,7 @@ pub struct Relay {
     catalogue: Option<CatalogueNotifier>,
     inventory: Option<Inventory>,
     gpu: Option<GpuRuntime>,
+    usage: Option<Arc<UsageReporter>>,
     tunnel_listener: TcpListener,
     api_listener: TcpListener,
 }
@@ -70,6 +73,18 @@ impl Relay {
             Some(inventory) => Some(Inventory::new(inventory).map_err(RelayError::Inventory)?),
             None => None,
         };
+        let usage = match (&config.gpu, &config.inventory) {
+            (Some(_), Some(inventory)) => Some(
+                UsageReporter::new(
+                    &inventory.usage_url,
+                    inventory.secret.expose(),
+                    inventory.usage_spool.clone(),
+                )
+                .map_err(RelayError::Gpu)?,
+            ),
+            _ => None,
+        };
+        let usage = usage.map(Arc::new);
         let gpu = match &config.gpu {
             Some(gpu) => Some(GpuRuntime {
                 registry: GpuRegistry::new(
@@ -98,6 +113,7 @@ impl Relay {
             litellm,
             catalogue,
             inventory,
+            usage,
             gpu,
             tunnel_listener,
             api_listener,
@@ -120,8 +136,8 @@ impl Relay {
         let registry = Registry::new();
         let auth = Arc::new(self.auth);
         let gpu = self.gpu.map(Arc::new);
-        let gpu_api = match (&gpu, &config.gpu) {
-            (Some(runtime), Some(gpu_config)) => Some(Arc::new(GpuApiState {
+        let gpu_api = match (&gpu, &config.gpu, &self.usage) {
+            (Some(runtime), Some(gpu_config), Some(usage)) => Some(Arc::new(GpuApiState {
                 auth: auth.clone(),
                 registry: runtime.registry.clone(),
                 limits: runtime.limits,
@@ -133,6 +149,7 @@ impl Relay {
                 max_job_bytes: gpu_config.max_job_bytes,
                 body_timeout: config.idle_timeout,
                 topup_url: gpu_config.topup_url.clone(),
+                usage: usage.clone(),
             })),
             _ => None,
         };
@@ -179,6 +196,15 @@ impl Relay {
             async move {
                 if let Some(notifier) = notifier {
                     catalogue::run(notifier, signal, stop).await;
+                }
+            }
+        };
+        let usage_task = {
+            let stop = shutdown.clone();
+            let usage = self.usage.clone();
+            async move {
+                if let Some(usage) = usage {
+                    usage.run(stop).await;
                 }
             }
         };
@@ -232,6 +258,7 @@ impl Relay {
             reconcile::run(registry, self.litellm, timing, catalogue_signal, shutdown,),
             catalogue_task,
             inventory_task,
+            usage_task,
         );
         tracing::info!("relay.stopped");
     }

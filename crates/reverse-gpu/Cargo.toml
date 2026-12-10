@@ -11,6 +11,7 @@ publish.workspace = true
 base64.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
+getrandom.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
