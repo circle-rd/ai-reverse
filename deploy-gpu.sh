@@ -320,7 +320,7 @@ if [ "$SKIP_PACKAGES" -eq 0 ]; then
     esac
     ${SUDO[@]} apt-get -o Acquire::Retries=10 update -qq
     ${SUDO[@]} apt-get -o Acquire::Retries=10 install -y -qq --no-install-recommends \
-        ca-certificates curl gnupg podman iproute2 iputils-ping
+        ca-certificates curl gnupg podman uidmap fuse-overlayfs iproute2 iputils-ping
     if ! have docker || ! ${SUDO[@]} docker compose version >/dev/null 2>&1 || ! ${SUDO[@]} docker buildx version >/dev/null 2>&1 || ! have nvidia-ctk; then
         case "${ID:-}" in
             ubuntu) docker_repo="ubuntu" ;;
@@ -360,6 +360,15 @@ if [ "$SKIP_PACKAGES" -eq 0 ]; then
             nvidia-container-toolkit
     fi
     ${SUDO[@]} systemctl enable --now docker >/dev/null 2>&1 || ${SUDO[@]} service docker start
+fi
+
+# Rootless Podman cannot map UIDs without these helpers; fail here instead of
+# deep inside the image pre-pull.
+if ! as_user sh -c 'command -v podman >/dev/null && command -v newuidmap >/dev/null && command -v newgidmap >/dev/null'; then
+    die "rootless Podman is missing newuidmap/newgidmap; install the uidmap package (Debian/Ubuntu: apt-get install uidmap)"
+fi
+if ! as_user podman info >/dev/null 2>&1; then
+    die "rootless Podman cannot initialise its store for user ${TARGET_USER}; check: podman info (Debian/Ubuntu: apt-get install uidmap fuse-overlayfs)"
 fi
 
 have nvidia-smi || die "nvidia-smi not found; install the NVIDIA driver first (e.g. apt install nvidia-driver) and reboot"
