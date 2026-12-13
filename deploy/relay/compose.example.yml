@@ -24,12 +24,19 @@ services:
       - relay-net
     labels:
       - traefik.enable=true
-      # Only the tunnel listener is published. Never route 8081 through Traefik:
-      # the OpenAI surface is LiteLLM's private upstream.
+      # The tunnel listener is the host catch-all. On the API listener only
+      # /gpu/v1 is public (the SDK calls it); the OpenAI surface stays private.
       - traefik.http.routers.relay.rule=Host(`relay.example.com`)
       - traefik.http.routers.relay.entrypoints=websecure
       - traefik.http.routers.relay.tls.certresolver=letsencrypt
+      - traefik.http.routers.relay.service=relay
       - traefik.http.services.relay.loadbalancer.server.port=8080
+      - traefik.http.routers.relay-gpu.rule=Host(`relay.example.com`) && PathPrefix(`/gpu/v1`)
+      - traefik.http.routers.relay-gpu.entrypoints=websecure
+      - traefik.http.routers.relay-gpu.tls.certresolver=letsencrypt
+      - traefik.http.routers.relay-gpu.priority=200
+      - traefik.http.routers.relay-gpu.service=relay-gpu
+      - traefik.http.services.relay-gpu.loadbalancer.server.port=8081
 
 networks:
   relay-net:

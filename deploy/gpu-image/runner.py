@@ -156,10 +156,14 @@ def program(job: dict[str, Any]) -> str:
 
 def run(job: dict[str, Any]) -> int:
     text = program(job)
+    # /work is populated from the image with root-owned dot directories; give
+    # IPython and Jupyter fresh writable paths before the kernel inherits them.
+    os.environ.setdefault("IPYTHONDIR", "/work/ipython")
+    os.environ.setdefault("JUPYTER_CONFIG_DIR", "/work/jupyter")
     # The container sees only the granted devices through CDI, renumbered from
     # zero. Setting CUDA_VISIBLE_DEVICES to host indexes would map to nothing.
     connection = os.path.join(tempfile.mkdtemp(prefix="kernel-"), "connection.json")
-    manager = KernelManager(kernel_name="python3")
+    manager = KernelManager(kernel_name="python3", transport="ipc")
     manager.connection_file = connection
     manager.start_kernel()
     client = manager.client()
