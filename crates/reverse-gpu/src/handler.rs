@@ -220,6 +220,7 @@ mod tests {
             }],
             max_jobs: 1,
             python_versions: vec![PythonVersion::Py314],
+            hardware: None,
         })
     }
 

@@ -628,6 +628,15 @@ expands to most of the 1 MiB frame cap.
 `GPU_RUNTIME=fake` accepts jobs without starting a container, which is useful
 for a dry run.
 
+The node reports what it detects about its host to the relay in the private
+inventory (the same place the agent reports it to): platform, product, vendor,
+GPU model names, memory, CPU and, when the operator declares them, a local
+`GPU_HOSTNAME` and a `GPU_MACHINE_ID` (or `GPU_MACHINE_ID_FILE` pointing at
+`/etc/machine-id`). Both are owner-only; like the agent's `AGENT_HOSTNAME`,
+the hostname must be a short local name, never an IP address or a DNS name,
+and the machine id is only used to derive an owner-scoped pseudonym. Neither
+is published to LiteLLM or to anyone but the resource owner.
+
 
 ### Relay side
 

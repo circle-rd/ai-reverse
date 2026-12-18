@@ -27,6 +27,8 @@ readonly MIN_DOCKER="27.0.0"
 readonly MIN_COMPOSE="2.20.0"
 
 GPU_NAME="${GPU_NAME:-}"
+GPU_HOSTNAME="${GPU_HOSTNAME:-}"
+GPU_MACHINE_ID_FILE="${GPU_MACHINE_ID_FILE:-}"
 NODE_IMAGE="${GPU_NODE_IMAGE:-$DEFAULT_NODE_IMAGE}"
 SANDBOX_VERSIONS="$DEFAULT_SANDBOX_VERSIONS"
 declare -A SANDBOX_IMAGE_OVERRIDES=()
@@ -58,6 +60,9 @@ $SCRIPT_NAME - deploy the RAIVERSED reverse-gpu node on one machine
 Usage: $SCRIPT_NAME [--name NAME] [options]
 
   --name NAME            resource name (default: <hostname>-<random>)
+  --hostname NAME        local hostname to report in your private inventory (default: not reported)
+  --machine-id-file PATH file holding the 32-hex machine id (e.g. /etc/machine-id);
+                         its content is copied into the node's .env (default: not reported)
   --image IMAGE          node image (default: $DEFAULT_NODE_IMAGE)
   --sandbox-images LIST  comma-separated Python runtimes to install (default: $DEFAULT_SANDBOX_VERSIONS)
   --sandbox-image V=IMG  override the image for one runtime, repeatable (V in 3.12,3.13,3.14)
@@ -80,13 +85,15 @@ Usage: $SCRIPT_NAME [--name NAME] [options]
   --dry-run              show what would be done, change nothing
   -h, --help             this help
 
-Environment: GPU_NAME, GPU_NODE_IMAGE, sudo rights for system packages.
+Environment: GPU_NAME, GPU_HOSTNAME, GPU_MACHINE_ID_FILE, GPU_NODE_IMAGE, sudo rights for system packages.
 EOF
 }
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --name) GPU_NAME="${2:?--name needs a value}"; shift ;;
+        --hostname) GPU_HOSTNAME="${2:?--hostname needs a value}"; shift ;;
+        --machine-id-file) GPU_MACHINE_ID_FILE="${2:?--machine-id-file needs a value}"; shift ;;
         --image) NODE_IMAGE="${2:?--image needs a value}"; shift ;;
         --sandbox-images) SANDBOX_VERSIONS="${2:?--sandbox-images needs a value}"; shift ;;
         --sandbox-image)
@@ -125,6 +132,31 @@ if [ -n "$GPU_NAME" ]; then
         *[!a-z0-9-]*|-*|*-) die "--name must be 1-63 lowercase letters, digits or dashes, starting with a letter or digit" ;;
     esac
     [ "${#GPU_NAME}" -le 63 ] || die "--name must be at most 63 characters"
+fi
+
+if [ -n "$GPU_HOSTNAME" ]; then
+    case "$GPU_HOSTNAME" in
+        *[!a-zA-Z0-9-]*|-*|*-) die "--hostname must be a local name: letters, digits and dashes, not starting or ending with a dash" ;;
+    esac
+    [ "${#GPU_HOSTNAME}" -le 63 ] || die "--hostname must be at most 63 characters"
+    case "$GPU_HOSTNAME" in
+        *[a-zA-Z]*) ;;
+        *) die "--hostname must contain at least one letter" ;;
+    esac
+    numeric_groups=$(printf '%s' "$GPU_HOSTNAME" | tr '-' '\n' | grep -c -E '^[0-9]+$' || true)
+    [ "$numeric_groups" -lt 4 ] || die "--hostname looks like an IP address; use a local name, not an address"
+fi
+if [ -n "$GPU_MACHINE_ID_FILE" ]; then
+    machine_id=$(tr -d '[:space:]' < "$GPU_MACHINE_ID_FILE" 2>/dev/null || true)
+    case "$machine_id" in
+        *[!0-9a-f]*|"") die "--machine-id-file must contain 32 lowercase hex characters (e.g. /etc/machine-id)" ;;
+    esac
+    [ "${#machine_id}" -eq 32 ] || die "--machine-id-file must contain exactly 32 lowercase hex characters (e.g. /etc/machine-id)"
+    case "$machine_id" in
+        00000000000000000000000000000000) die "--machine-id-file must not be all zeroes" ;;
+    esac
+    GPU_MACHINE_ID="$machine_id"
+    unset machine_id
 fi
 case "$ALLOWED_INDEXES" in
     ''|*[!0-9,]*) die "--indexes must be a comma-separated list of NVIDIA indexes" ;;
@@ -233,7 +265,7 @@ if [[ "$ALLOWED_INDEXES" == *,* ]]; then PRIMARY_INDEX="${ALLOWED_INDEXES%%,*}";
 [ -n "${PRIMARY_INDEX:-}" ] || PRIMARY_INDEX="${ALLOWED_INDEXES%%,*}"
 
 if [ "$DRY_RUN" -eq 1 ]; then
-    log "dry run: would install packages and configure CDI/Docker for user $TARGET_USER, write $INSTALL_DIR and start reverse-gpu (resource name '${GPU_NAME:-<generated>}') with Python $SANDBOX_VERSIONS (default $DEFAULT_PYTHON)"
+    log "dry run: would install packages and configure CDI/Docker for user $TARGET_USER, write $INSTALL_DIR and start reverse-gpu (resource name '${GPU_NAME:-<generated>}', hostname '${GPU_HOSTNAME:-<not reported>}'${GPU_MACHINE_ID:+, with machine id}) with Python $SANDBOX_VERSIONS (default $DEFAULT_PYTHON)"
     exit 0
 fi
 
@@ -476,6 +508,12 @@ chmod 644 "$INSTALL_DIR/compose.yml"
 : > "$INSTALL_DIR/.env"
 if [ -n "$GPU_NAME" ]; then
     printf 'GPU_NAME=%s\n' "$GPU_NAME" >> "$INSTALL_DIR/.env"
+fi
+if [ -n "$GPU_HOSTNAME" ]; then
+    printf 'GPU_HOSTNAME=%s\n' "$GPU_HOSTNAME" >> "$INSTALL_DIR/.env"
+fi
+if [ -n "$GPU_MACHINE_ID" ]; then
+    printf 'GPU_MACHINE_ID=%s\n' "$GPU_MACHINE_ID" >> "$INSTALL_DIR/.env"
 fi
 cat >> "$INSTALL_DIR/.env" <<EOF
 GPU_RELAY_URL=$RELAY

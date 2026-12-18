@@ -428,6 +428,9 @@ pub struct GpuInfo {
     /// Python runtimes this node offers.
     #[serde(default = "default_python_versions")]
     pub python_versions: Vec<PythonVersion>,
+    /// What the node detected about its host; absent on older nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<HardwareInfo>,
 }
 
 /// A job submitted by the relay through the tunnel, served at [`GPU_JOBS_PATH`].
@@ -983,6 +986,7 @@ mod tests {
             }],
             max_jobs: 2,
             python_versions: vec![PythonVersion::Py314],
+            hardware: None,
         };
         let json = serde_json::to_string(&info).unwrap();
         assert_eq!(
@@ -1074,6 +1078,7 @@ mod tests {
             gpus: Vec::new(),
             max_jobs: 1,
             python_versions: vec![PythonVersion::Py314],
+            hardware: None,
         };
         let json = serde_json::to_string(&info).expect("info json");
         assert!(json.contains("\"pythonVersions\":[\"3.14\"]"));

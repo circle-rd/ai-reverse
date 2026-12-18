@@ -433,6 +433,7 @@ mod billing_tests {
             }],
             max_jobs: 1,
             python_versions: vec![PythonVersion::Py314],
+            hardware: None,
         };
         let _node = registry.attach(
             &info,
