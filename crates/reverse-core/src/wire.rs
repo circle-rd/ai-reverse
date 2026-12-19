@@ -158,6 +158,15 @@ pub struct HardwareInfo {
 }
 
 impl HardwareInfo {
+    /// Scopes the host pseudonym to one verified owner, so the same machine stays unlinkable
+    /// across owners.
+    #[must_use]
+    pub fn scoped_to_owner(&self, owner: &str) -> Self {
+        let mut scoped = self.clone();
+        scoped.host_id = self.host_id.as_ref().map(|id| id.for_owner(owner));
+        scoped
+    }
+
     /// Removes owner-only identity before publishing model metadata.
     #[must_use]
     pub fn without_private_identity(&self) -> Self {
@@ -297,7 +306,8 @@ pub struct ModelEntry {
 pub struct ModelsSnapshot {
     /// Incremented on every change of `models` or `engine_available`.
     pub revision: u64,
-    /// Whether the last poll of the engine succeeded.
+    /// Whether the engine answered recently. A single failed poll keeps the previous value; the
+    /// engine is reported unavailable only after several consecutive failed polls.
     pub engine_available: bool,
     /// Models announced by the agent, including configured extras.
     pub models: Vec<ModelEntry>,
@@ -428,6 +438,9 @@ pub struct GpuInfo {
     /// Python runtimes this node offers.
     #[serde(default = "default_python_versions")]
     pub python_versions: Vec<PythonVersion>,
+    /// What the node detected about its host; absent on older nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<HardwareInfo>,
 }
 
 /// A job submitted by the relay through the tunnel, served at [`GPU_JOBS_PATH`].
@@ -909,6 +922,29 @@ mod tests {
     }
 
     #[test]
+    fn hardware_is_scoped_per_owner_and_the_same_machine_stays_unlinkable() {
+        let hardware = HardwareInfo {
+            host_id: Some(
+                crate::host_identity::HostId::from_machine_id("0123456789abcdef0123456789abcdef")
+                    .unwrap(),
+            ),
+            hostname: None,
+            kind: HardwareKind::Other,
+            product: None,
+            vendor: None,
+            gpus: Vec::new(),
+            memory_mb: 0,
+            cpu_arch: "x86_64".to_owned(),
+            cpu_cores: 1,
+        };
+        let alice = hardware.scoped_to_owner("alice");
+        let bob = hardware.scoped_to_owner("bob");
+        assert_ne!(alice.host_id, hardware.host_id);
+        assert_ne!(alice.host_id, bob.host_id);
+        assert_eq!(alice, hardware.scoped_to_owner("alice"));
+    }
+
+    #[test]
     fn agent_info_round_trips_with_camel_case_and_kebab_kind() {
         let json = r#"{"agentVersion":"0.1.0","startedAt":5,"hardware":{"kind":"dgx-spark","product":null,"vendor":null,"gpus":["NVIDIA GB10"],"memoryMb":122880,"cpuArch":"aarch64","cpuCores":20}}"#;
         let info: AgentInfo = serde_json::from_str(json).unwrap();
@@ -983,6 +1019,7 @@ mod tests {
             }],
             max_jobs: 2,
             python_versions: vec![PythonVersion::Py314],
+            hardware: None,
         };
         let json = serde_json::to_string(&info).unwrap();
         assert_eq!(
@@ -1074,6 +1111,7 @@ mod tests {
             gpus: Vec::new(),
             max_jobs: 1,
             python_versions: vec![PythonVersion::Py314],
+            hardware: None,
         };
         let json = serde_json::to_string(&info).expect("info json");
         assert!(json.contains("\"pythonVersions\":[\"3.14\"]"));

@@ -383,7 +383,7 @@ impl Registry {
     }
 
     /// Records the hardware a connected node reported about its host.
-    pub fn record_hardware(&self, client: &ClientId, node_id: &str, mut hardware: HardwareInfo) {
+    pub fn record_hardware(&self, client: &ClientId, node_id: &str, hardware: HardwareInfo) {
         let mut inner = self.lock();
         let mut changed = false;
         if let Some(tunnel) = inner
@@ -391,10 +391,7 @@ impl Registry {
             .get_mut(client)
             .and_then(|all| all.iter_mut().find(|t| t.node_id == node_id))
         {
-            hardware.host_id = hardware
-                .host_id
-                .as_ref()
-                .map(|id| id.for_owner(&tunnel.owner_sub));
+            let hardware = hardware.scoped_to_owner(&tunnel.owner_sub);
             changed = tunnel.hardware.as_ref() != Some(&hardware);
             tunnel.hardware = Some(hardware);
         }

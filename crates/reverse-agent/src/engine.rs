@@ -150,7 +150,7 @@ pub async fn read(upstream: &Upstream, memo: &mut Memo, operator_slots: Option<i
         && memo.props_supported != Some(false)
     {
         match upstream
-            .get_text("/props", MAX_SMALL_BYTES, PROBE_BUDGET)
+            .get_text("/props", crate::servers::MAX_PROPS_BYTES, PROBE_BUDGET)
             .await
         {
             Ok((StatusCode::OK, text)) => match parse_props(&text) {
@@ -530,6 +530,22 @@ sglang:max_total_num_tokens{engine_type="unified",model_name="m",tp_rank="0"} 37
         assert_eq!(r.running, UNKNOWN);
         assert_eq!(r.version.as_deref(), Some("b6000"));
         assert_eq!(r.hint(), Some(EngineHint::MetricsDisabled));
+    }
+
+    #[tokio::test]
+    async fn a_llama_cpp_props_larger_than_the_small_probe_cap_is_still_read() {
+        let template = "x".repeat(200 * 1024);
+        let body: &'static str = Box::leak(
+            format!(r#"{{"total_slots":1,"build_info":"b13119","chat_template":"{template}"}}"#)
+                .into_boxed_str(),
+        );
+        let routes: &'static [crate::test_support::Route] =
+            Box::leak(Box::new([("/metrics", 501, ""), ("/props", 200, body)]));
+        let upstream = upstream_serving(routes).await;
+        let r = read(&upstream, &mut Memo::default(), None).await;
+        assert_eq!(r.kind, EngineKind::LlamaCpp);
+        assert_eq!(r.max_slots, 1);
+        assert_eq!(r.version.as_deref(), Some("b13119"));
     }
 
     #[tokio::test]

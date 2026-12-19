@@ -3,7 +3,7 @@
 All notable changes to the agent, the GPU node and the relay are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.4.1] - 2026-12-19
 
 ### Changed
 
@@ -54,6 +54,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `reverse-core`: an origin with port `0` or outside `1..65535` is refused by
+  `BaseUrl` (relay, issuer, engine, hub) instead of silently using the scheme default.
+- `deploy.sh`: `--upstream` validates `AGENT_UPSTREAM_URL` before configuration is
+  written: the engine must be plain HTTP (TLS is refused), and a non-loopback
+  plain-HTTP engine requires `--insecure` at install time instead of failing when
+  the agent starts. Loopback is matched on the exact host (`localhost`, `::1`,
+  `127.x.y.z`), so `localhost.evil` or `127.evil.com` still require `--insecure`.
+  Origins that carry credentials, a path, a query or a malformed host or port are
+  refused for the relay, the issuer and the engine, as the agent itself refuses them.
+- `reverse-agent`: llama.cpp model facts and engine slots are read even when
+  `/props` is larger than the small probe cap, because the response embeds the
+  full chat template (hundreds of KiB on recent builds), up to a 4 MiB cap; such
+  engines were previously left unclassified with no context window and unknown
+  slot count.
 - `reverse-gpu`: a job killed by its timeout no longer leaves the sandbox
   running — the podman container is removed explicitly when the run future is
   dropped (`--rm` never ran because `kill_on_drop` only signals the podman

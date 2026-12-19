@@ -27,6 +27,15 @@ pub enum GpuInfoError {
     Probe(String),
 }
 
+/// Host identity reported in the private inventory; both fields stay operator-declared.
+#[derive(Debug, Clone, Default)]
+pub struct HostIdentity {
+    /// Owner-scoped host pseudonym.
+    pub host_id: Option<reverse_core::host_identity::HostId>,
+    /// Operator-declared local hostname.
+    pub hostname: Option<reverse_core::host_identity::HostName>,
+}
+
 /// Builds the resource description for the configured devices.
 ///
 /// `nvidia-smi` is the only source that preserves the real device index. On GB10
@@ -38,11 +47,15 @@ pub async fn probe(
     max_jobs: u32,
     allowed: &[u32],
     python_versions: &[PythonVersion],
+    identity: HostIdentity,
 ) -> Result<GpuInfo, GpuInfoError> {
     // Synchronous filesystem reads stay off the async runtime.
-    let detected = tokio::task::spawn_blocking(|| reverse_agent::hardware::detect(Path::new("/")))
-        .await
-        .map_err(|error| GpuInfoError::Probe(error.to_string()))?;
+    let mut detected =
+        tokio::task::spawn_blocking(|| reverse_agent::hardware::detect(Path::new("/")))
+            .await
+            .map_err(|error| GpuInfoError::Probe(error.to_string()))?;
+    detected.host_id = identity.host_id;
+    detected.hostname = identity.hostname;
     let parsed = nvidia_smi_devices().await;
     let devices = select_devices(allowed, parsed, &detected)?;
     if devices.is_empty() {
@@ -53,6 +66,7 @@ pub async fn probe(
         gpus: devices,
         max_jobs,
         python_versions: python_versions.to_vec(),
+        hardware: Some(detected),
     })
 }
 

@@ -76,7 +76,7 @@ Usage: $SCRIPT_NAME [options]
   --secret KEY           engine bearer key (visible in the shell history; prefer
                          --engine-key-file or AGENT_UPSTREAM_API_KEY)
   --gpu / --no-gpu       force or disable GPU device access (the image is the same)
-  --insecure             allow plain HTTP to a non-loopback relay or issuer
+  --insecure             allow plain HTTP to a non-loopback relay, issuer or engine
   --reconfigure          rediscover the engine even if a deployment exists
   --no-pull              use a local image without pulling it
   --user-service         install and start raiversed-agent.service with systemd --user
@@ -218,19 +218,56 @@ url_origin() {
     printf '%s' "$1" | sed -E 's#^([a-zA-Z][a-zA-Z0-9+.-]*://[^/]+).*#\1#'
 }
 
+url_host() {
+    local rest=${1#*://}
+    rest=${rest%%/*}
+    case "$rest" in
+        \[*) rest=${rest#\[}; printf '%s' "${rest%%]*}" ;;
+        *) printf '%s' "${rest%%:*}" ;;
+    esac
+}
+
+is_loopback_url() {
+    local host octet
+    host=$(url_host "$1" | tr '[:upper:]' '[:lower:]')
+    case "$host" in
+        localhost|::1) return 0 ;;
+    esac
+    octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+    printf '%s' "$host" | grep -Eq "^127\.$octet\.$octet\.$octet\$"
+}
+
+authority_ok() {
+    local port
+    printf '%s' "$1" | grep -Eq '^(\[[0-9A-Fa-f]*:[0-9A-Fa-f:.]*\]|[A-Za-z0-9._-]+)(:[0-9]{1,5})?$' || return 1
+    port=$(printf '%s' "$1" | sed -n 's/.*:\([0-9]*\)$/\1/p')
+    [ -z "$port" ] || { [ "$port" -ge 1 ] && [ "$port" -le 65535 ]; }
+}
+
 validate_url() {
     key=$1
     value=$2
+    local rest authority path
     case "$value" in
-        https://?*) ;;
-        http://?*)
-            case "$value" in
-                http://127.*|http://localhost*|http://\[::1\]*) ;;
-                *) [ "$INSECURE" -eq 1 ] || die "$key uses plain HTTP to a non-loopback host; pass --insecure to allow it" ;;
-            esac
-            ;;
+        https://?*) rest=${value#https://} ;;
+        http://?*) rest=${value#http://} ;;
         *) die "$key must be an http(s) origin (got '$value')" ;;
     esac
+    authority=${rest%%[/?#]*}
+    path=${rest#"$authority"}
+    case "$authority" in
+        *@*) die "$key must not carry credentials" ;;
+    esac
+    authority_ok "$authority" || die "$key has a malformed host or port (got '$value')"
+    case "$path" in
+        ''|/) ;;
+        *) die "$key must be an origin without path, query or fragment (got '$value')" ;;
+    esac
+    case "$value" in
+        https://*) return 0 ;;
+    esac
+    is_loopback_url "$value" || [ "$INSECURE" -eq 1 ] \
+        || die "$key uses plain HTTP to a non-loopback host; pass --insecure to allow it"
 }
 
 discover_servers() {
@@ -297,6 +334,10 @@ candidate_field() {
 choose_server() {
     if [ -n "$UPSTREAM" ]; then
         SELECTED_URL=$(normalize_url "$UPSTREAM")
+        case "$SELECTED_URL" in
+            http://?*) validate_url "AGENT_UPSTREAM_URL" "$SELECTED_URL" ;;
+            *) die "AGENT_UPSTREAM_URL must use plain HTTP (TLS to the engine is not supported)" ;;
+        esac
         SELECTED_PORT=$(printf '%s' "$SELECTED_URL" | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p')
         SELECTED_PROCESS="${SELECTED_PORT:+port $SELECTED_PORT}"
         return

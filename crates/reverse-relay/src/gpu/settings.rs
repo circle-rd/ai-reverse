@@ -50,6 +50,7 @@ impl GpuRegistry {
                     gpus: node.gpus.clone(),
                     max_jobs: node.max_jobs,
                     python_versions: node.python_versions.clone(),
+                    hardware: node.hardware.clone(),
                     leases: node
                         .leases
                         .iter()

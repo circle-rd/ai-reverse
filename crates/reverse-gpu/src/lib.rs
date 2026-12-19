@@ -43,11 +43,16 @@ pub async fn run(config: GpuConfig, shutdown: watch::Receiver<bool>) -> Result<(
         config.allowed_indexes.clone(),
     );
     let python_versions: Vec<_> = config.images.keys().copied().collect();
+    let identity = info::HostIdentity {
+        host_id: config.host_id,
+        hostname: config.hostname,
+    };
     let info = info::probe(
         &probe_config.0,
         probe_config.1,
         &probe_config.2,
         &python_versions,
+        identity,
     )
     .await
     .map(Arc::new)

@@ -4,12 +4,12 @@ use reverse_core::wire::ModelTag;
 use serde_json::Value;
 use tokio::time::Instant;
 
-use super::{Answer, Facts, ask, context_of, finish, flag};
+use super::{Answer, Facts, MAX_PROPS_BYTES, ask_limited, context_of, finish, flag};
 use crate::hub_id::hub_id;
 use crate::upstream::Upstream;
 
 pub(super) async fn facts(upstream: &Upstream, deadline: Instant) -> Option<Facts> {
-    let value = match ask(upstream, "/props", None, deadline).await? {
+    let value = match ask_limited(upstream, "/props", None, deadline, MAX_PROPS_BYTES).await? {
         Answer::Json(value) => value,
         Answer::Absent => return None,
     };
