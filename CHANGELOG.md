@@ -54,6 +54,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `reverse-core`: an origin with port `0` or outside `1..65535` is refused by
+  `BaseUrl` (relay, issuer, engine, hub) instead of silently using the scheme default.
 - `deploy.sh`: `--upstream` validates `AGENT_UPSTREAM_URL` before configuration is
   written: the engine must be plain HTTP (TLS is refused), and a non-loopback
   plain-HTTP engine requires `--insecure` at install time instead of failing when
