@@ -84,7 +84,9 @@ flowchart LR
   `reverse-agent` OAuth client registered for the device flow with the
   `tunnel:serve` scope and the relay URL as its resource.
 - A local OpenAI-compatible engine bound to `127.0.0.1` (or another
-  loopback address); TLS to the engine is intentionally unsupported.
+  loopback address); TLS to the engine is intentionally unsupported. A
+  non-loopback engine origin is accepted only as plain HTTP with
+  `AGENT_INSECURE_TRANSPORT=true` (`--insecure` in `deploy.sh`).
 - Optional egress for model enrichment: with `AGENT_HF_METADATA=true` (the
   default), model ids are sent to the Hugging Face API over HTTPS
   (`AGENT_HF_URL`) for tags and public owner metadata. Set it to `false` to
@@ -115,8 +117,10 @@ Requirements:
   carry the `tunnel:serve` scope; a confidential client is refused with `invalid_client`.
   The script checks this before starting the agent.
 - An OpenAI-compatible inference server listening on a local TCP port. The script probes
-  `/v1/models`; a single answer is selected automatically, several answers are shown as a
-  numbered list.
+  `/v1/models` on the loopback address; a single answer is selected automatically, several
+  answers are shown as a numbered list. Pass `--upstream URL` for a server bound to another
+  address; a non-loopback URL also needs `--insecure` because the engine transport is plain
+  HTTP.
 - GPU metrics are optional. NVIDIA needs the NVIDIA Container Toolkit on the host (the
   script refuses to continue if a GPU is present but the toolkit is not configured); AMD
   and Intel use `/dev/dri`. The agent image ships nvtop 3.4.
@@ -239,7 +243,7 @@ Required settings have no silent defaults. Supplying both `KEY` and
 | `AGENT_UPSTREAM_HEADERS_TIMEOUT_SECS` | no | Engine answer deadline. Default 900. |
 | `AGENT_IDLE_TIMEOUT_SECS` | no | Body stall limit, both directions. Default 600. |
 | `AGENT_MAX_REQUEST_BYTES` | no | Largest request body accepted. Default 67108864. |
-| `AGENT_INSECURE_TRANSPORT` | no | Allow plain HTTP to a non-loopback relay. Default `false`. |
+| `AGENT_INSECURE_TRANSPORT` | no | Allow plain HTTP to a non-loopback relay, issuer or engine. Default `false`. |
 | `AGENT_EXTRA_MODELS` | no | Comma-separated ids announced in addition to the engine's `/v1/models`. |
 | `AGENT_MODEL_TAGS` | no | `model=tag[,tag][;…]`; optional override that replaces every detected tag for the named models. |
 | `AGENT_HF_METADATA` | no | `true`/`false`: consult the hub for model capabilities, author claims and public owner avatars. Default `true`. |
@@ -253,8 +257,8 @@ Required settings have no silent defaults. Supplying both `KEY` and
 `*` Exactly one of the direct and `_FILE` forms is required when the secret is
 set. Secrets are never echoed in errors or logs.
 
-Plain-text transport to a non-loopback relay is refused unless
-`AGENT_INSECURE_TRANSPORT=true` is set explicitly.
+Plain-text transport to a non-loopback host (relay, issuer or engine) is refused unless
+`AGENT_INSECURE_TRANSPORT=true` is set explicitly (`--insecure` in `deploy.sh`).
 
 ### Relay settings
 
@@ -381,7 +385,7 @@ downstream consumers (LiteLLM, dashboards, SDKs) use to classify it.
   | --- | --- | --- | --- |
   | Ollama | `GET /api/tags`, then `POST /api/show` per model | the `capabilities` list: `completion` → `text`, `tools`, `vision`, `embedding`, `audio` → `speech`, … | announced id |
   | SGLang | `GET /model_info`, or `/get_model_info` | `is_generation` → `text` or `embedding`; `has_image_understanding` → `vision`; `has_audio_understanding` → `speech` | `model_path` |
-  | llama.cpp | `GET /props` | `modalities` (`vision`, `audio`, `video`); a `chat_template` → `text`; `chat_template_caps.supports_tools` → `tools` | `model_path` |
+  | llama.cpp | `GET /props` | `modalities` (`vision`, `audio`, `video`); a `chat_template` → `text`; `chat_template_caps.supports_tools` → `tools` (the response is read in full even when the template is large) | `model_path` |
   | vLLM | none | nothing: the hub or the override decides | per-model `root` in `/v1/models` |
   | TEI | `GET /info` (also used when `/v1/models` is absent) | `model_type.embedding` → `embedding`; `model_type.reranker` → `rerank`; `max_input_length` → context window | `model_id` |
 

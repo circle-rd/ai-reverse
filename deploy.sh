@@ -76,7 +76,7 @@ Usage: $SCRIPT_NAME [options]
   --secret KEY           engine bearer key (visible in the shell history; prefer
                          --engine-key-file or AGENT_UPSTREAM_API_KEY)
   --gpu / --no-gpu       force or disable GPU device access (the image is the same)
-  --insecure             allow plain HTTP to a non-loopback relay or issuer
+  --insecure             allow plain HTTP to a non-loopback relay, issuer or engine
   --reconfigure          rediscover the engine even if a deployment exists
   --no-pull              use a local image without pulling it
   --user-service         install and start raiversed-agent.service with systemd --user
@@ -463,6 +463,7 @@ write_config() {
         MACHINE_MOUNT=1
     fi
 
+    validate_url "AGENT_UPSTREAM_URL" "$SELECTED_URL"
     {
         printf 'AGENT_RELAY_URL=%s\n' "$RELAY"
         printf 'AGENT_UPSTREAM_URL=%s\n' "$SELECTED_URL"

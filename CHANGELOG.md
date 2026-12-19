@@ -3,7 +3,7 @@
 All notable changes to the agent, the GPU node and the relay are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.4.1] - 2026-12-19
 
 ### Changed
 
@@ -54,6 +54,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `deploy.sh`: the generated configuration validates `AGENT_UPSTREAM_URL` like
+  the relay and issuer origins; a non-loopback plain-HTTP engine now requires
+  `--insecure` at install time instead of failing when the agent starts.
 - `reverse-agent`: llama.cpp model facts and engine slots are read even when
   `/props` is larger than the small probe cap, because the response embeds the
   full chat template (hundreds of KiB on recent builds); such engines were
