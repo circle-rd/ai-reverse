@@ -59,6 +59,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   plain-HTTP engine requires `--insecure` at install time instead of failing when
   the agent starts. Loopback is matched on the exact host (`localhost`, `::1`,
   `127.x.y.z`), so `localhost.evil` or `127.evil.com` still require `--insecure`.
+  Origins that carry credentials, a path or a query are refused for the relay,
+  the issuer and the engine, as the agent itself refuses them.
 - `reverse-agent`: llama.cpp model facts and engine slots are read even when
   `/props` is larger than the small probe cap, because the response embeds the
   full chat template (hundreds of KiB on recent builds), up to a 4 MiB cap; such

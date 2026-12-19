@@ -240,14 +240,27 @@ is_loopback_url() {
 validate_url() {
     key=$1
     value=$2
+    local rest authority path
     case "$value" in
-        https://?*) ;;
-        http://?*)
-            is_loopback_url "$value" || [ "$INSECURE" -eq 1 ] \
-                || die "$key uses plain HTTP to a non-loopback host; pass --insecure to allow it"
-            ;;
+        https://?*) rest=${value#https://} ;;
+        http://?*) rest=${value#http://} ;;
         *) die "$key must be an http(s) origin (got '$value')" ;;
     esac
+    authority=${rest%%[/?#]*}
+    path=${rest#"$authority"}
+    case "$authority" in
+        *@*) die "$key must not carry credentials" ;;
+    esac
+    [ -n "$(url_host "$value")" ] || die "$key has no host (got '$value')"
+    case "$path" in
+        ''|/) ;;
+        *) die "$key must be an origin without path, query or fragment (got '$value')" ;;
+    esac
+    case "$value" in
+        https://*) return 0 ;;
+    esac
+    is_loopback_url "$value" || [ "$INSECURE" -eq 1 ] \
+        || die "$key uses plain HTTP to a non-loopback host; pass --insecure to allow it"
 }
 
 discover_servers() {
