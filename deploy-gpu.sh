@@ -28,6 +28,7 @@ readonly MIN_COMPOSE="2.20.0"
 
 GPU_NAME="${GPU_NAME:-}"
 GPU_HOSTNAME="${GPU_HOSTNAME:-}"
+GPU_MACHINE_ID="${GPU_MACHINE_ID:-}"
 GPU_MACHINE_ID_FILE="${GPU_MACHINE_ID_FILE:-}"
 NODE_IMAGE="${GPU_NODE_IMAGE:-$DEFAULT_NODE_IMAGE}"
 SANDBOX_VERSIONS="$DEFAULT_SANDBOX_VERSIONS"
@@ -399,9 +400,6 @@ fi
 if ! as_user sh -c 'command -v podman >/dev/null && command -v newuidmap >/dev/null && command -v newgidmap >/dev/null'; then
     die "rootless Podman is missing newuidmap/newgidmap; install the uidmap package (Debian/Ubuntu: apt-get install uidmap)"
 fi
-if ! as_user podman info >/dev/null 2>&1; then
-    die "rootless Podman cannot initialise its store for user ${TARGET_USER}; check: podman info (Debian/Ubuntu: apt-get install uidmap fuse-overlayfs)"
-fi
 
 have nvidia-smi || die "nvidia-smi not found; install the NVIDIA driver first (e.g. apt install nvidia-driver) and reboot"
 have nvidia-ctk || die "nvidia-ctk not found after installation; check the NVIDIA Container Toolkit repository"
@@ -430,8 +428,24 @@ fi
 grep -qm1 'cdiVersion' /etc/cdi/nvidia.yaml || die "the generated CDI spec is missing cdiVersion"
 log "CDI spec written to /etc/cdi/nvidia.yaml (devices: $(grep -oE 'name: [^ ]+' /etc/cdi/nvidia.yaml | awk '{print $2}' | paste -sd, -))"
 
-STEP "Pinning the node and sandbox image digests"
+STEP "Pinning the node image digest"
 NODE_IMAGE=$(pin_image docker "$NODE_IMAGE")
+
+STEP "Enabling the rootless Podman socket for $TARGET_USER"
+${SUDO[@]} loginctl enable-linger "$TARGET_USER" || die "could not enable linger for $TARGET_USER; podman.socket would stop at logout"
+as_user systemctl --user daemon-reload || die "systemd user manager unavailable for $TARGET_USER"
+as_user systemctl --user enable --now podman.socket || die "could not enable podman.socket for $TARGET_USER" 
+SOCKET="/run/user/$TARGET_UID/podman/podman.sock"
+for _ in 1 2 3 4 5; do
+    [ -S "$SOCKET" ] && break
+    sleep 1
+done
+[ -S "$SOCKET" ] || die "Podman socket did not appear at $SOCKET"
+if ! as_user podman info >/dev/null 2>&1; then
+    die "rootless Podman cannot initialise its store for user ${TARGET_USER}; check: podman info (Debian/Ubuntu: apt-get install uidmap fuse-overlayfs)"
+fi
+
+STEP "Pinning the sandbox image digests for the Podman store of $TARGET_USER"
 GPU_IMAGES_ENV=""
 for version in $(printf '%s' "$SANDBOX_VERSIONS" | tr ' ' '\n'); do
     if [ -n "${SANDBOX_IMAGE_OVERRIDES[$version]:-}" ]; then
@@ -445,17 +459,6 @@ for version in $(printf '%s' "$SANDBOX_VERSIONS" | tr ' ' '\n'); do
     fi
     GPU_IMAGES_ENV="${GPU_IMAGES_ENV}${version}=${pinned}"
 done
-
-STEP "Enabling the rootless Podman socket for $TARGET_USER"
-${SUDO[@]} loginctl enable-linger "$TARGET_USER" || die "could not enable linger for $TARGET_USER; podman.socket would stop at logout"
-as_user systemctl --user daemon-reload || die "systemd user manager unavailable for $TARGET_USER"
-as_user systemctl --user enable --now podman.socket || die "could not enable podman.socket for $TARGET_USER" 
-SOCKET="/run/user/$TARGET_UID/podman/podman.sock"
-for _ in 1 2 3 4 5; do
-    [ -S "$SOCKET" ] && break
-    sleep 1
-done
-[ -S "$SOCKET" ] || die "Podman socket did not appear at $SOCKET"
 
 STEP "Pre-pulling the sandbox images into the Podman store of $TARGET_USER"
 if [ "$SKIP_PULL" -eq 0 ]; then

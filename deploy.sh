@@ -297,6 +297,10 @@ candidate_field() {
 choose_server() {
     if [ -n "$UPSTREAM" ]; then
         SELECTED_URL=$(normalize_url "$UPSTREAM")
+        case "$SELECTED_URL" in
+            http://?*) validate_url "AGENT_UPSTREAM_URL" "$SELECTED_URL" ;;
+            *) die "AGENT_UPSTREAM_URL must use plain HTTP (TLS to the engine is not supported)" ;;
+        esac
         SELECTED_PORT=$(printf '%s' "$SELECTED_URL" | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p')
         SELECTED_PROCESS="${SELECTED_PORT:+port $SELECTED_PORT}"
         return
@@ -463,7 +467,6 @@ write_config() {
         MACHINE_MOUNT=1
     fi
 
-    validate_url "AGENT_UPSTREAM_URL" "$SELECTED_URL"
     {
         printf 'AGENT_RELAY_URL=%s\n' "$RELAY"
         printf 'AGENT_UPSTREAM_URL=%s\n' "$SELECTED_URL"

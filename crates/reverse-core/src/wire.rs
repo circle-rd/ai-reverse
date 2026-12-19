@@ -158,6 +158,15 @@ pub struct HardwareInfo {
 }
 
 impl HardwareInfo {
+    /// Scopes the host pseudonym to one verified owner, so the same machine stays unlinkable
+    /// across owners.
+    #[must_use]
+    pub fn scoped_to_owner(&self, owner: &str) -> Self {
+        let mut scoped = self.clone();
+        scoped.host_id = self.host_id.as_ref().map(|id| id.for_owner(owner));
+        scoped
+    }
+
     /// Removes owner-only identity before publishing model metadata.
     #[must_use]
     pub fn without_private_identity(&self) -> Self {
@@ -297,7 +306,8 @@ pub struct ModelEntry {
 pub struct ModelsSnapshot {
     /// Incremented on every change of `models` or `engine_available`.
     pub revision: u64,
-    /// Whether the last poll of the engine succeeded.
+    /// Whether the engine answered recently. A single failed poll keeps the previous value; the
+    /// engine is reported unavailable only after several consecutive failed polls.
     pub engine_available: bool,
     /// Models announced by the agent, including configured extras.
     pub models: Vec<ModelEntry>,
@@ -909,6 +919,29 @@ mod tests {
             let parsed: ModelTag = serde_json::from_str(&json).unwrap();
             assert_eq!(ModelTag::parse(parsed.as_str()), Some(parsed));
         }
+    }
+
+    #[test]
+    fn hardware_is_scoped_per_owner_and_the_same_machine_stays_unlinkable() {
+        let hardware = HardwareInfo {
+            host_id: Some(
+                crate::host_identity::HostId::from_machine_id("0123456789abcdef0123456789abcdef")
+                    .unwrap(),
+            ),
+            hostname: None,
+            kind: HardwareKind::Other,
+            product: None,
+            vendor: None,
+            gpus: Vec::new(),
+            memory_mb: 0,
+            cpu_arch: "x86_64".to_owned(),
+            cpu_cores: 1,
+        };
+        let alice = hardware.scoped_to_owner("alice");
+        let bob = hardware.scoped_to_owner("bob");
+        assert_ne!(alice.host_id, hardware.host_id);
+        assert_ne!(alice.host_id, bob.host_id);
+        assert_eq!(alice, hardware.scoped_to_owner("alice"));
     }
 
     #[test]

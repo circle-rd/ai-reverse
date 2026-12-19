@@ -31,7 +31,7 @@ services:
       - traefik.http.routers.relay.tls.certresolver=letsencrypt
       - traefik.http.routers.relay.service=relay
       - traefik.http.services.relay.loadbalancer.server.port=8080
-      - traefik.http.routers.relay-gpu.rule=Host(`relay.example.com`) && PathPrefix(`/gpu/v1`)
+      - traefik.http.routers.relay-gpu.rule=Host(`relay.example.com`) && (Path(`/gpu/v1`) || PathPrefix(`/gpu/v1/`))
       - traefik.http.routers.relay-gpu.entrypoints=websecure
       - traefik.http.routers.relay-gpu.tls.certresolver=letsencrypt
       - traefik.http.routers.relay-gpu.priority=200

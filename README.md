@@ -213,9 +213,10 @@ docker compose -f compose.example.yml up -d
 ```
 
 The compose example expects a Traefik network and routes
-`relay.example.com` to the tunnel listener. It routes only `/gpu/v1` on the
-API listener (`RELAY_API_LISTEN`) so the GPU SDK can reach it; never expose the
-rest of that listener. Behind Traefik, keep `RELAY_TRUST_FORWARDED_FOR=true`.
+`relay.example.com` to the tunnel listener. It routes only `/gpu/v1` and its
+descendants (`/gpu/v1/...`) on the API listener (`RELAY_API_LISTEN`) so the GPU SDK
+can reach it; a path such as `/gpu/v1evil` is not forwarded. Never expose the rest of
+that listener. Behind Traefik, keep `RELAY_TRUST_FORWARDED_FOR=true`.
 
 ## Configuration
 
@@ -385,7 +386,7 @@ downstream consumers (LiteLLM, dashboards, SDKs) use to classify it.
   | --- | --- | --- | --- |
   | Ollama | `GET /api/tags`, then `POST /api/show` per model | the `capabilities` list: `completion` → `text`, `tools`, `vision`, `embedding`, `audio` → `speech`, … | announced id |
   | SGLang | `GET /model_info`, or `/get_model_info` | `is_generation` → `text` or `embedding`; `has_image_understanding` → `vision`; `has_audio_understanding` → `speech` | `model_path` |
-  | llama.cpp | `GET /props` | `modalities` (`vision`, `audio`, `video`); a `chat_template` → `text`; `chat_template_caps.supports_tools` → `tools` (the response is read in full even when the template is large) | `model_path` |
+  | llama.cpp | `GET /props` | `modalities` (`vision`, `audio`, `video`); a `chat_template` → `text`; `chat_template_caps.supports_tools` → `tools` (the response is read in full up to a 4 MiB cap, so large chat templates do not hide the model) | `model_path` |
   | vLLM | none | nothing: the hub or the override decides | per-model `root` in `/v1/models` |
   | TEI | `GET /info` (also used when `/v1/models` is absent) | `model_type.embedding` → `embedding`; `model_type.reranker` → `rerank`; `max_input_length` → context window | `model_id` |
 
@@ -462,6 +463,9 @@ downstream consumers (LiteLLM, dashboards, SDKs) use to classify it.
   `occupied`), the host uptime, CPU load, memory use and hottest thermal zone,
   each GPU's utilisation, memory share, temperature and power draw, and the
   agent's own speed test. A figure the agent cannot read is `-1`, never `0`.
+  Engine availability follows the last polls: a single failed `/v1/models` poll keeps the
+  engine reported as available, and it becomes unavailable after three consecutive failed
+  polls (`engine.unavailable` is logged then).
   This status is not written to `model_info`: it changes every few seconds and
   would make the relay replace the deployment continuously.
   Relays also open `/_agent/events` and consume a newline-delimited JSON stream of
