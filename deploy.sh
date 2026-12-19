@@ -237,6 +237,13 @@ is_loopback_url() {
     printf '%s' "$host" | grep -Eq "^127\.$octet\.$octet\.$octet\$"
 }
 
+authority_ok() {
+    local port
+    printf '%s' "$1" | grep -Eq '^(\[[0-9A-Fa-f]*:[0-9A-Fa-f:.]*\]|[A-Za-z0-9._-]+)(:[0-9]{1,5})?$' || return 1
+    port=$(printf '%s' "$1" | sed -n 's/.*:\([0-9]*\)$/\1/p')
+    [ -z "$port" ] || { [ "$port" -ge 1 ] && [ "$port" -le 65535 ]; }
+}
+
 validate_url() {
     key=$1
     value=$2
@@ -251,7 +258,7 @@ validate_url() {
     case "$authority" in
         *@*) die "$key must not carry credentials" ;;
     esac
-    [ -n "$(url_host "$value")" ] || die "$key has no host (got '$value')"
+    authority_ok "$authority" || die "$key has a malformed host or port (got '$value')"
     case "$path" in
         ''|/) ;;
         *) die "$key must be an origin without path, query or fragment (got '$value')" ;;
