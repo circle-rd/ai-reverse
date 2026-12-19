@@ -54,6 +54,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `reverse-agent`: llama.cpp model facts and engine slots are read even when
+  `/props` is larger than the small probe cap, because the response embeds the
+  full chat template (hundreds of KiB on recent builds); such engines were
+  previously left unclassified with no context window and unknown slot count.
 - `reverse-gpu`: a job killed by its timeout no longer leaves the sandbox
   running — the podman container is removed explicitly when the run future is
   dropped (`--rm` never ran because `kill_on_drop` only signals the podman
