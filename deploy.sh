@@ -218,16 +218,33 @@ url_origin() {
     printf '%s' "$1" | sed -E 's#^([a-zA-Z][a-zA-Z0-9+.-]*://[^/]+).*#\1#'
 }
 
+url_host() {
+    local rest=${1#*://}
+    rest=${rest%%/*}
+    case "$rest" in
+        \[*) rest=${rest#\[}; printf '%s' "${rest%%]*}" ;;
+        *) printf '%s' "${rest%%:*}" ;;
+    esac
+}
+
+is_loopback_url() {
+    local host octet
+    host=$(url_host "$1" | tr '[:upper:]' '[:lower:]')
+    case "$host" in
+        localhost|::1) return 0 ;;
+    esac
+    octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+    printf '%s' "$host" | grep -Eq "^127\.$octet\.$octet\.$octet\$"
+}
+
 validate_url() {
     key=$1
     value=$2
     case "$value" in
         https://?*) ;;
         http://?*)
-            case "$value" in
-                http://127.*|http://localhost*|http://\[::1\]*) ;;
-                *) [ "$INSECURE" -eq 1 ] || die "$key uses plain HTTP to a non-loopback host; pass --insecure to allow it" ;;
-            esac
+            is_loopback_url "$value" || [ "$INSECURE" -eq 1 ] \
+                || die "$key uses plain HTTP to a non-loopback host; pass --insecure to allow it"
             ;;
         *) die "$key must be an http(s) origin (got '$value')" ;;
     esac

@@ -54,10 +54,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- `deploy.sh`: `--upstream` validates `AGENT_UPSTREAM_URL` before anything is
+- `deploy.sh`: `--upstream` validates `AGENT_UPSTREAM_URL` before configuration is
   written: the engine must be plain HTTP (TLS is refused), and a non-loopback
   plain-HTTP engine requires `--insecure` at install time instead of failing when
-  the agent starts.
+  the agent starts. Loopback is matched on the exact host (`localhost`, `::1`,
+  `127.x.y.z`), so `localhost.evil` or `127.evil.com` still require `--insecure`.
 - `reverse-agent`: llama.cpp model facts and engine slots are read even when
   `/props` is larger than the small probe cap, because the response embeds the
   full chat template (hundreds of KiB on recent builds), up to a 4 MiB cap; such
