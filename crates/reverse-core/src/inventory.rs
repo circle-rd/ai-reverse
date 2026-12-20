@@ -220,6 +220,9 @@ pub struct InventoryGpuNode {
     /// Python runtimes it offers.
     #[serde(default = "default_python_versions")]
     pub python_versions: Vec<PythonVersion>,
+    /// What the node reported about its host; absent on nodes that do not share it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<HardwareInfo>,
     /// Leases it is running now.
     pub leases: Vec<InventoryGpuLease>,
 }
@@ -377,6 +380,7 @@ mod tests {
                 }],
                 max_jobs: 2,
                 python_versions: vec![PythonVersion::Py314],
+                hardware: None,
                 leases: vec![InventoryGpuLease {
                     lease_id: "lease-1".to_owned(),
                     owner_sub: "consumer".to_owned(),

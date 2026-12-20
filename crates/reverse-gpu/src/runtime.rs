@@ -115,7 +115,8 @@ impl PodmanRuntime {
             "--env=PYTHONUNBUFFERED=1".to_owned(),
         ];
         for index in &spec.gpu_indexes {
-            args.push(format!("--device=nvidia.com/gpu=gpu{index}"));
+            // Rootless Podman resolves the NVIDIA CDI device by index, not by `gpu<idx>`.
+            args.push(format!("--device=nvidia.com/gpu={index}"));
         }
         args.push(image.clone());
         Ok(args)
@@ -430,8 +431,8 @@ mod tests {
             "--read-only",
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
-            "--device=nvidia.com/gpu=gpu0",
-            "--device=nvidia.com/gpu=gpu1",
+            "--device=nvidia.com/gpu=0",
+            "--device=nvidia.com/gpu=1",
             "--pids-limit=512",
             "--memory=8192m",
             "--cpus=4",

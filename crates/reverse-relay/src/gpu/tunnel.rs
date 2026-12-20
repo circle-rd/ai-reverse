@@ -162,6 +162,7 @@ mod tests {
             }],
             max_jobs: 2,
             python_versions: vec![PythonVersion::Py314],
+            hardware: None,
         }
     }
 

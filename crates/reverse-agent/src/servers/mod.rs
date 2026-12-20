@@ -24,6 +24,9 @@ use crate::upstream::Upstream;
 
 const PROBE_BUDGET: Duration = Duration::from_secs(2);
 const MAX_PROBE_BYTES: usize = 64 * 1024;
+/// llama.cpp's `/props` carries the full chat template, which routinely exceeds the small
+/// probe cap (hundreds of KiB for recent templates).
+pub(crate) const MAX_PROPS_BYTES: usize = 4 * 1024 * 1024;
 
 /// What a server declares about one model.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -186,6 +189,16 @@ async fn ask(
     body: Option<Value>,
     deadline: Instant,
 ) -> Option<Answer> {
+    ask_limited(upstream, path, body, deadline, MAX_PROBE_BYTES).await
+}
+
+async fn ask_limited(
+    upstream: &Upstream,
+    path: &str,
+    body: Option<Value>,
+    deadline: Instant,
+    max_bytes: usize,
+) -> Option<Answer> {
     let budget = deadline.saturating_duration_since(Instant::now());
     if budget.is_zero() {
         return None;
@@ -195,10 +208,10 @@ async fn ask(
         Some(body) => {
             let bytes = serde_json::to_vec(&body).ok()?;
             upstream
-                .post_json_text(path, bytes, MAX_PROBE_BYTES, budget)
+                .post_json_text(path, bytes, max_bytes, budget)
                 .await
         }
-        None => upstream.get_text(path, MAX_PROBE_BYTES, budget).await,
+        None => upstream.get_text(path, max_bytes, budget).await,
     };
     match result {
         Ok((StatusCode::OK, text)) => serde_json::from_str(&text).ok().map(Answer::Json),
@@ -229,7 +242,7 @@ async fn detect(upstream: &Upstream, deadline: Instant) -> Option<Family> {
             return Some(Family::Sglang);
         }
     }
-    match ask(upstream, "/props", None, deadline).await? {
+    match ask_limited(upstream, "/props", None, deadline, MAX_PROPS_BYTES).await? {
         Answer::Json(value)
             if value.get("total_slots").is_some() || value.get("chat_template_caps").is_some() =>
         {
@@ -430,6 +443,32 @@ mod tests {
         );
         assert_eq!(facts.context_length, Some(8192));
         assert_eq!(facts.hub_id.as_deref(), Some("org/Repo-Q4_K_M"));
+    }
+
+    #[tokio::test]
+    async fn a_llama_cpp_props_with_a_large_chat_template_still_describes_the_model() {
+        let template = "x".repeat(200 * 1024);
+        let body: &'static str = Box::leak(
+            format!(
+                r#"{{"total_slots":1,"model_path":"/models/org/Repo/model-Q6_K.gguf","default_generation_settings":{{"n_ctx":262144}},"chat_template":"{template}","modalities":{{"vision":false}},"chat_template_caps":{{"supports_tools":true}}}}"#
+            )
+            .into_boxed_str(),
+        );
+        let routes: &'static [Route] = Box::leak(Box::new([("/props", 200, body)]));
+        let upstream = upstream_serving(routes).await;
+        let mut memo = Memo::default();
+        let found = read(
+            &upstream,
+            &ids(&["qwen"]),
+            &mut memo,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(memo.family, Some(Family::LlamaCpp));
+        let facts = &found[&name("qwen")];
+        assert_eq!(facts.tags, vec![ModelTag::Text, ModelTag::Tools]);
+        assert_eq!(facts.context_length, Some(262144));
+        assert_eq!(facts.hub_id.as_deref(), Some("org/Repo"));
     }
 
     #[tokio::test]

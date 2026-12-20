@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use hyper::client::conn::http2::SendRequest;
 use reverse_core::body::ProxyBody;
-use reverse_core::wire::{GpuDevice, GpuInfo, PythonVersion};
+use reverse_core::wire::{GpuDevice, GpuInfo, HardwareInfo, PythonVersion};
 use tokio::sync::Notify;
 
 /// A handle to one GPU node's tunnel.
@@ -59,6 +59,7 @@ pub(super) struct Node {
     pub(super) gpus: Vec<GpuDevice>,
     pub(super) max_jobs: u32,
     pub(super) python_versions: Vec<PythonVersion>,
+    pub(super) hardware: Option<HardwareInfo>,
     pub(super) sender: TunnelSender,
     pub(super) leases: BTreeMap<String, LeaseInfo>,
     pub(super) last_used: u64,
@@ -216,6 +217,10 @@ impl GpuRegistry {
         sender: TunnelSender,
     ) -> NodeGuard {
         let replaced = Arc::new(Notify::new());
+        let hardware = info
+            .hardware
+            .as_ref()
+            .map(|hardware| hardware.scoped_to_owner(&owner_sub));
         let mut inner = self.lock();
         inner.next_generation += 1;
         let generation = inner.next_generation;
@@ -243,6 +248,7 @@ impl GpuRegistry {
             gpus: info.gpus.clone(),
             max_jobs: info.max_jobs,
             python_versions: info.python_versions.clone(),
+            hardware,
             sender,
             leases,
             last_used: 0,
@@ -758,6 +764,7 @@ mod tests {
             gpus: devices(indexes),
             max_jobs,
             python_versions: versions,
+            hardware: None,
         }
     }
 
@@ -773,6 +780,7 @@ mod tests {
                 .collect(),
             max_jobs: 4,
             python_versions: vec![PythonVersion::Py314],
+            hardware: None,
         }
     }
 
@@ -1155,5 +1163,41 @@ mod tests {
             price_usd_per_gpu_hour: reverse_core::inventory::Price::parse("1.5").expect("price"),
             max_gpus: 4,
         }]));
+    }
+
+    #[test]
+    fn a_node_keeps_its_host_identity_scoped_to_its_owner() {
+        let registry = test_registry();
+        let mut info = rig_info("a", 1);
+        info.hardware = Some(HardwareInfo {
+            host_id: Some(
+                reverse_core::host_identity::HostId::from_machine_id(
+                    "0123456789abcdef0123456789abcdef",
+                )
+                .expect("host id"),
+            ),
+            hostname: None,
+            kind: reverse_core::wire::HardwareKind::Other,
+            product: None,
+            vendor: None,
+            gpus: Vec::new(),
+            memory_mb: 0,
+            cpu_arch: "x86_64".to_owned(),
+            cpu_cores: 1,
+        });
+        let raw = info.hardware.as_ref().and_then(|hw| hw.host_id.clone());
+        let _a = registry.attach(
+            &info,
+            "gpu://u-alice/a".to_owned(),
+            "n1".into(),
+            "alice".into(),
+            sender(),
+        );
+        let stored = registry.lock().nodes_by_resource["gpu://u-alice/a"][0]
+            .hardware
+            .as_ref()
+            .and_then(|hw| hw.host_id.clone());
+        assert!(stored.is_some());
+        assert_ne!(stored, raw);
     }
 }

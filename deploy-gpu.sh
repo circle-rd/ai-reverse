@@ -27,6 +27,9 @@ readonly MIN_DOCKER="27.0.0"
 readonly MIN_COMPOSE="2.20.0"
 
 GPU_NAME="${GPU_NAME:-}"
+GPU_HOSTNAME="${GPU_HOSTNAME:-}"
+GPU_MACHINE_ID="${GPU_MACHINE_ID:-}"
+GPU_MACHINE_ID_FILE="${GPU_MACHINE_ID_FILE:-}"
 NODE_IMAGE="${GPU_NODE_IMAGE:-$DEFAULT_NODE_IMAGE}"
 SANDBOX_VERSIONS="$DEFAULT_SANDBOX_VERSIONS"
 declare -A SANDBOX_IMAGE_OVERRIDES=()
@@ -58,6 +61,9 @@ $SCRIPT_NAME - deploy the RAIVERSED reverse-gpu node on one machine
 Usage: $SCRIPT_NAME [--name NAME] [options]
 
   --name NAME            resource name (default: <hostname>-<random>)
+  --hostname NAME        local hostname to report in your private inventory (default: not reported)
+  --machine-id-file PATH file holding the 32-hex machine id (e.g. /etc/machine-id);
+                         its content is copied into the node's .env (default: not reported)
   --image IMAGE          node image (default: $DEFAULT_NODE_IMAGE)
   --sandbox-images LIST  comma-separated Python runtimes to install (default: $DEFAULT_SANDBOX_VERSIONS)
   --sandbox-image V=IMG  override the image for one runtime, repeatable (V in 3.12,3.13,3.14)
@@ -80,13 +86,15 @@ Usage: $SCRIPT_NAME [--name NAME] [options]
   --dry-run              show what would be done, change nothing
   -h, --help             this help
 
-Environment: GPU_NAME, GPU_NODE_IMAGE, sudo rights for system packages.
+Environment: GPU_NAME, GPU_HOSTNAME, GPU_MACHINE_ID_FILE, GPU_NODE_IMAGE, sudo rights for system packages.
 EOF
 }
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --name) GPU_NAME="${2:?--name needs a value}"; shift ;;
+        --hostname) GPU_HOSTNAME="${2:?--hostname needs a value}"; shift ;;
+        --machine-id-file) GPU_MACHINE_ID_FILE="${2:?--machine-id-file needs a value}"; shift ;;
         --image) NODE_IMAGE="${2:?--image needs a value}"; shift ;;
         --sandbox-images) SANDBOX_VERSIONS="${2:?--sandbox-images needs a value}"; shift ;;
         --sandbox-image)
@@ -125,6 +133,31 @@ if [ -n "$GPU_NAME" ]; then
         *[!a-z0-9-]*|-*|*-) die "--name must be 1-63 lowercase letters, digits or dashes, starting with a letter or digit" ;;
     esac
     [ "${#GPU_NAME}" -le 63 ] || die "--name must be at most 63 characters"
+fi
+
+if [ -n "$GPU_HOSTNAME" ]; then
+    case "$GPU_HOSTNAME" in
+        *[!a-zA-Z0-9-]*|-*|*-) die "--hostname must be a local name: letters, digits and dashes, not starting or ending with a dash" ;;
+    esac
+    [ "${#GPU_HOSTNAME}" -le 63 ] || die "--hostname must be at most 63 characters"
+    case "$GPU_HOSTNAME" in
+        *[a-zA-Z]*) ;;
+        *) die "--hostname must contain at least one letter" ;;
+    esac
+    numeric_groups=$(printf '%s' "$GPU_HOSTNAME" | tr '-' '\n' | grep -c -E '^[0-9]+$' || true)
+    [ "$numeric_groups" -lt 4 ] || die "--hostname looks like an IP address; use a local name, not an address"
+fi
+if [ -n "$GPU_MACHINE_ID_FILE" ]; then
+    machine_id=$(tr -d '[:space:]' < "$GPU_MACHINE_ID_FILE" 2>/dev/null || true)
+    case "$machine_id" in
+        *[!0-9a-f]*|"") die "--machine-id-file must contain 32 lowercase hex characters (e.g. /etc/machine-id)" ;;
+    esac
+    [ "${#machine_id}" -eq 32 ] || die "--machine-id-file must contain exactly 32 lowercase hex characters (e.g. /etc/machine-id)"
+    case "$machine_id" in
+        00000000000000000000000000000000) die "--machine-id-file must not be all zeroes" ;;
+    esac
+    GPU_MACHINE_ID="$machine_id"
+    unset machine_id
 fi
 case "$ALLOWED_INDEXES" in
     ''|*[!0-9,]*) die "--indexes must be a comma-separated list of NVIDIA indexes" ;;
@@ -233,7 +266,7 @@ if [[ "$ALLOWED_INDEXES" == *,* ]]; then PRIMARY_INDEX="${ALLOWED_INDEXES%%,*}";
 [ -n "${PRIMARY_INDEX:-}" ] || PRIMARY_INDEX="${ALLOWED_INDEXES%%,*}"
 
 if [ "$DRY_RUN" -eq 1 ]; then
-    log "dry run: would install packages and configure CDI/Docker for user $TARGET_USER, write $INSTALL_DIR and start reverse-gpu (resource name '${GPU_NAME:-<generated>}') with Python $SANDBOX_VERSIONS (default $DEFAULT_PYTHON)"
+    log "dry run: would install packages and configure CDI/Docker for user $TARGET_USER, write $INSTALL_DIR and start reverse-gpu (resource name '${GPU_NAME:-<generated>}', hostname '${GPU_HOSTNAME:-<not reported>}'${GPU_MACHINE_ID:+, with machine id}) with Python $SANDBOX_VERSIONS (default $DEFAULT_PYTHON)"
     exit 0
 fi
 
@@ -320,7 +353,7 @@ if [ "$SKIP_PACKAGES" -eq 0 ]; then
     esac
     ${SUDO[@]} apt-get -o Acquire::Retries=10 update -qq
     ${SUDO[@]} apt-get -o Acquire::Retries=10 install -y -qq --no-install-recommends \
-        ca-certificates curl gnupg podman iproute2 iputils-ping
+        ca-certificates curl gnupg podman uidmap fuse-overlayfs iproute2 iputils-ping
     if ! have docker || ! ${SUDO[@]} docker compose version >/dev/null 2>&1 || ! ${SUDO[@]} docker buildx version >/dev/null 2>&1 || ! have nvidia-ctk; then
         case "${ID:-}" in
             ubuntu) docker_repo="ubuntu" ;;
@@ -362,6 +395,12 @@ if [ "$SKIP_PACKAGES" -eq 0 ]; then
     ${SUDO[@]} systemctl enable --now docker >/dev/null 2>&1 || ${SUDO[@]} service docker start
 fi
 
+# Rootless Podman cannot map UIDs without these helpers; fail here instead of
+# deep inside the image pre-pull.
+if ! as_user sh -c 'command -v podman >/dev/null && command -v newuidmap >/dev/null && command -v newgidmap >/dev/null'; then
+    die "rootless Podman is missing newuidmap/newgidmap; install the uidmap package (Debian/Ubuntu: apt-get install uidmap)"
+fi
+
 have nvidia-smi || die "nvidia-smi not found; install the NVIDIA driver first (e.g. apt install nvidia-driver) and reboot"
 have nvidia-ctk || die "nvidia-ctk not found after installation; check the NVIDIA Container Toolkit repository"
 
@@ -389,8 +428,24 @@ fi
 grep -qm1 'cdiVersion' /etc/cdi/nvidia.yaml || die "the generated CDI spec is missing cdiVersion"
 log "CDI spec written to /etc/cdi/nvidia.yaml (devices: $(grep -oE 'name: [^ ]+' /etc/cdi/nvidia.yaml | awk '{print $2}' | paste -sd, -))"
 
-STEP "Pinning the node and sandbox image digests"
+STEP "Pinning the node image digest"
 NODE_IMAGE=$(pin_image docker "$NODE_IMAGE")
+
+STEP "Enabling the rootless Podman socket for $TARGET_USER"
+${SUDO[@]} loginctl enable-linger "$TARGET_USER" || die "could not enable linger for $TARGET_USER; podman.socket would stop at logout"
+as_user systemctl --user daemon-reload || die "systemd user manager unavailable for $TARGET_USER"
+as_user systemctl --user enable --now podman.socket || die "could not enable podman.socket for $TARGET_USER" 
+SOCKET="/run/user/$TARGET_UID/podman/podman.sock"
+for _ in 1 2 3 4 5; do
+    [ -S "$SOCKET" ] && break
+    sleep 1
+done
+[ -S "$SOCKET" ] || die "Podman socket did not appear at $SOCKET"
+if ! as_user podman info >/dev/null 2>&1; then
+    die "rootless Podman cannot initialise its store for user ${TARGET_USER}; check: podman info (Debian/Ubuntu: apt-get install uidmap fuse-overlayfs)"
+fi
+
+STEP "Pinning the sandbox image digests for the Podman store of $TARGET_USER"
 GPU_IMAGES_ENV=""
 for version in $(printf '%s' "$SANDBOX_VERSIONS" | tr ' ' '\n'); do
     if [ -n "${SANDBOX_IMAGE_OVERRIDES[$version]:-}" ]; then
@@ -404,17 +459,6 @@ for version in $(printf '%s' "$SANDBOX_VERSIONS" | tr ' ' '\n'); do
     fi
     GPU_IMAGES_ENV="${GPU_IMAGES_ENV}${version}=${pinned}"
 done
-
-STEP "Enabling the rootless Podman socket for $TARGET_USER"
-${SUDO[@]} loginctl enable-linger "$TARGET_USER" || die "could not enable linger for $TARGET_USER; podman.socket would stop at logout"
-as_user systemctl --user daemon-reload || die "systemd user manager unavailable for $TARGET_USER"
-as_user systemctl --user enable --now podman.socket || die "could not enable podman.socket for $TARGET_USER" 
-SOCKET="/run/user/$TARGET_UID/podman/podman.sock"
-for _ in 1 2 3 4 5; do
-    [ -S "$SOCKET" ] && break
-    sleep 1
-done
-[ -S "$SOCKET" ] || die "Podman socket did not appear at $SOCKET"
 
 STEP "Pre-pulling the sandbox images into the Podman store of $TARGET_USER"
 if [ "$SKIP_PULL" -eq 0 ]; then
@@ -467,6 +511,12 @@ chmod 644 "$INSTALL_DIR/compose.yml"
 : > "$INSTALL_DIR/.env"
 if [ -n "$GPU_NAME" ]; then
     printf 'GPU_NAME=%s\n' "$GPU_NAME" >> "$INSTALL_DIR/.env"
+fi
+if [ -n "$GPU_HOSTNAME" ]; then
+    printf 'GPU_HOSTNAME=%s\n' "$GPU_HOSTNAME" >> "$INSTALL_DIR/.env"
+fi
+if [ -n "$GPU_MACHINE_ID" ]; then
+    printf 'GPU_MACHINE_ID=%s\n' "$GPU_MACHINE_ID" >> "$INSTALL_DIR/.env"
 fi
 cat >> "$INSTALL_DIR/.env" <<EOF
 GPU_RELAY_URL=$RELAY

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use reverse_agent::node::{AuthSettings, NodeConfig};
 use reverse_core::config::{BaseUrl, ConfigError, Env};
+use reverse_core::host_identity::{HostId, HostName};
 use reverse_core::wire::{GPU_MAX_ARGS_BYTES, PythonVersion, valid_resource_name};
 
 const DEFAULT_MAX_JOBS: u32 = 2;
@@ -62,6 +63,10 @@ pub struct GpuConfig {
     pub tmpfs_mb: u64,
     /// Device flow and tunnel settings.
     pub node: NodeConfig,
+    /// Owner-scoped host pseudonym, reported only in the private inventory.
+    pub host_id: Option<HostId>,
+    /// Operator-declared local hostname, reported only in the private inventory.
+    pub hostname: Option<HostName>,
 }
 
 impl GpuConfig {
@@ -223,6 +228,20 @@ impl GpuConfig {
                 "must not exceed GPU_RECONNECT_MAX_SECS",
             ));
         }
+        let host_id = env
+            .secret("GPU_MACHINE_ID")?
+            .map(|value| {
+                HostId::from_machine_id(value.expose())
+                    .map_err(|error| ConfigError::invalid("GPU_MACHINE_ID", error))
+            })
+            .transpose()?;
+        let hostname = env
+            .optional("GPU_HOSTNAME")?
+            .map(|value| {
+                HostName::try_from(value)
+                    .map_err(|error| ConfigError::invalid("GPU_HOSTNAME", error))
+            })
+            .transpose()?;
 
         let config = Self {
             resource_name,
@@ -272,6 +291,8 @@ impl GpuConfig {
                 reconnect_min,
                 reconnect_max,
             },
+            host_id,
+            hostname,
         };
         for (key, is_zero) in [
             ("GPU_MEMORY_MB", config.memory_mb == 0),
@@ -512,6 +533,26 @@ mod tests {
         assert_eq!(cfg.allowed_indexes, vec![0]);
         assert_eq!(cfg.max_jobs, DEFAULT_MAX_JOBS);
         assert_eq!(cfg.runtime, RuntimeKind::Podman);
+    }
+
+    #[test]
+    fn the_owner_identity_is_optional_and_validated() {
+        let cfg = load(&[]).unwrap();
+        assert!(cfg.host_id.is_none());
+        assert!(cfg.hostname.is_none());
+        let cfg = load(&[
+            ("GPU_MACHINE_ID", "0123456789abcdef0123456789abcdef"),
+            ("GPU_HOSTNAME", "rig-a-local"),
+        ])
+        .unwrap();
+        assert!(cfg.host_id.is_some());
+        assert_eq!(
+            cfg.hostname.map(String::from).as_deref(),
+            Some("rig-a-local")
+        );
+        assert!(load(&[("GPU_MACHINE_ID", "nope")]).is_err());
+        assert!(load(&[("GPU_HOSTNAME", "192.0.2.10")]).is_err());
+        assert!(load(&[("GPU_HOSTNAME", "node.example.com")]).is_err());
     }
 
     #[test]

@@ -23,6 +23,26 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bound on the engine probes of one poll; what does not fit is asked again next cycle.
 const PROBE_BUDGET: Duration = Duration::from_secs(5);
 const MAX_MODEL_LIST_BYTES: usize = 1024 * 1024;
+/// Consecutive failed polls before the engine is declared unavailable. A single failed request
+/// is usually a connection the engine closed between two polls, not an outage: declaring it
+/// down at once empties the listing for one cycle.
+const MISSED_POLLS_BEFORE_UNAVAILABLE: u32 = 3;
+
+/// Counts consecutive failed polls of the engine.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Misses(u32);
+
+impl Misses {
+    fn succeeded(&mut self) {
+        self.0 = 0;
+    }
+
+    /// Records a failed poll; `true` once the engine must be declared unavailable.
+    fn failed(&mut self) -> bool {
+        self.0 = self.0.saturating_add(1);
+        self.0 >= MISSED_POLLS_BEFORE_UNAVAILABLE
+    }
+}
 
 #[derive(Deserialize)]
 struct ModelList {
@@ -77,6 +97,7 @@ pub async fn run(
     let mut resolved: BTreeMap<ModelName, ModelMetadata> = BTreeMap::new();
     let mut unknown = HashSet::new();
     let mut probes = servers::Memo::default();
+    let mut misses = Misses::default();
     loop {
         tokio::select! {
             _ = ticker.tick() => {}
@@ -86,6 +107,15 @@ pub async fn run(
             Ok(result) => result,
             Err(_) => Err(DiscoveryError::Timeout(FETCH_TIMEOUT)),
         };
+        if let Err(error) = &outcome {
+            if !misses.failed() {
+                tracing::warn!(%error, misses = misses.0, "engine.poll_missed");
+                probes.reset();
+                continue;
+            }
+        } else {
+            misses.succeeded();
+        }
         match &mut outcome {
             Ok(engine) => {
                 let mut probe_ids = engine.ids.clone();
@@ -567,6 +597,26 @@ mod tests {
                 ModelTag::Speech
             ]
         );
+    }
+
+    #[test]
+    fn a_single_missed_poll_keeps_the_engine_available() {
+        let mut misses = Misses::default();
+        assert!(!misses.failed());
+        assert!(!misses.failed());
+        assert!(misses.failed(), "the third miss in a row is an outage");
+        assert!(misses.failed(), "further misses stay unavailable");
+    }
+
+    #[test]
+    fn a_successful_poll_restarts_the_count() {
+        let mut misses = Misses::default();
+        assert!(!misses.failed());
+        assert!(!misses.failed());
+        misses.succeeded();
+        assert_eq!(misses, Misses::default());
+        assert!(!misses.failed());
+        assert!(!misses.failed());
     }
 
     #[test]

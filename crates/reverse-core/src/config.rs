@@ -185,6 +185,19 @@ impl BaseUrl {
         if !matches!(uri.path(), "" | "/") || uri.query().is_some() {
             return Err(ConfigError::invalid(key, "path and query are not allowed"));
         }
+        let explicit_port = authority
+            .as_str()
+            .rsplit_once(':')
+            .filter(|(_, port)| !authority.as_str().ends_with(']') && !port.is_empty())
+            .map(|(_, port)| port);
+        if let Some(port) = explicit_port
+            && !matches!(port.parse::<u16>(), Ok(value) if value != 0)
+        {
+            return Err(ConfigError::invalid(
+                key,
+                "port must be between 1 and 65535",
+            ));
+        }
         Ok(Self { scheme, authority })
     }
 
@@ -322,6 +335,7 @@ mod tests {
                 .unwrap()
                 .is_loopback()
         );
+        assert!(BaseUrl::parse("K", "http://[::1]").unwrap().is_loopback());
     }
 
     #[test]
@@ -332,6 +346,8 @@ mod tests {
             "http://u:p@host",
             "http://host/path",
             "http://host/?q=1",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:99999",
             "",
         ] {
             assert!(BaseUrl::parse("K", raw).is_err(), "{raw}");

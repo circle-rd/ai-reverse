@@ -210,8 +210,8 @@ must be written in English.** No exceptions.
   aliases.
 - Capability tags resolve in one order: `AGENT_MODEL_TAGS` (operator override,
   replaces everything else for the named model), otherwise the union of the
-  engine's own capability endpoints (`servers/`: Ollama, SGLang, llama.cpp and vLLM; each server has
-  its own probe module),
+  engine's own capability endpoints (`servers/`: Ollama, SGLang, llama.cpp, vLLM and TEI; each
+  server has its own probe module),
   the `/v1/models` hints, and the hub's `pipeline_tag` mapped in `catalog.rs`; no
   tag when none applies. Never infer tags from the model name: names are not a
   stable classification and new families would silently misclassify.
@@ -388,10 +388,12 @@ private helpers.
 ## 7. Security Requirements
 
 - Outbound-only: the agent opens no TCP listener and publishes no port.
-- The relay origin must be `https` unless `AGENT_INSECURE_TRANSPORT=true`
-  explicitly allows plain HTTP to a non-loopback host; loopback plaintext is
-  allowed for local development.
+- The relay and issuer origins must be `https` unless
+  `AGENT_INSECURE_TRANSPORT=true` explicitly allows plain HTTP to a
+  non-loopback host; loopback plaintext is allowed for local development.
 - The engine origin must be plain `http`; TLS to the local engine is rejected.
+  A non-loopback engine origin requires `AGENT_INSECURE_TRANSPORT=true`, like
+  the relay and issuer origins.
 - Agent authorization uses the device flow of the identity provider: a human
   approval in a browser; the verification URL and user code are shown on stderr
   and at `info` level. The refresh token and agent id are secrets: file mode

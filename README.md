@@ -84,7 +84,9 @@ flowchart LR
   `reverse-agent` OAuth client registered for the device flow with the
   `tunnel:serve` scope and the relay URL as its resource.
 - A local OpenAI-compatible engine bound to `127.0.0.1` (or another
-  loopback address); TLS to the engine is intentionally unsupported.
+  loopback address); TLS to the engine is intentionally unsupported. A
+  non-loopback engine origin is accepted only as plain HTTP with
+  `AGENT_INSECURE_TRANSPORT=true` (`--insecure` in `deploy.sh`).
 - Optional egress for model enrichment: with `AGENT_HF_METADATA=true` (the
   default), model ids are sent to the Hugging Face API over HTTPS
   (`AGENT_HF_URL`) for tags and public owner metadata. Set it to `false` to
@@ -115,8 +117,10 @@ Requirements:
   carry the `tunnel:serve` scope; a confidential client is refused with `invalid_client`.
   The script checks this before starting the agent.
 - An OpenAI-compatible inference server listening on a local TCP port. The script probes
-  `/v1/models`; a single answer is selected automatically, several answers are shown as a
-  numbered list.
+  `/v1/models` on the loopback address; a single answer is selected automatically, several
+  answers are shown as a numbered list. Pass `--upstream URL` for a server bound to another
+  address; a non-loopback URL also needs `--insecure` because the engine transport is plain
+  HTTP.
 - GPU metrics are optional. NVIDIA needs the NVIDIA Container Toolkit on the host (the
   script refuses to continue if a GPU is present but the toolkit is not configured); AMD
   and Intel use `/dev/dri`. The agent image ships nvtop 3.4.
@@ -197,8 +201,8 @@ If you uncomment the file form of the engine key, bind-mount it for the plain
 ### Relay
 
 The relay terminates agent tunnels and registers the announced models in
-LiteLLM. It publishes **only** the tunnel listener; the OpenAI surface stays on
-the private network for LiteLLM to call.
+LiteLLM. It publishes the tunnel listener and the `/gpu/v1` GPU API the SDK
+calls; the OpenAI surface stays on the private network for LiteLLM to call.
 
 ```bash
 cp deploy/relay/.env.example deploy/relay/.env   # then edit it
@@ -209,9 +213,10 @@ docker compose -f compose.example.yml up -d
 ```
 
 The compose example expects a Traefik network and routes
-`relay.example.com` to the tunnel listener. Do not route the API listener
-(`RELAY_API_LISTEN`) through the proxy. Behind Traefik, keep
-`RELAY_TRUST_FORWARDED_FOR=true`.
+`relay.example.com` to the tunnel listener. It routes only `/gpu/v1` and its
+descendants (`/gpu/v1/...`) on the API listener (`RELAY_API_LISTEN`) so the GPU SDK
+can reach it; a path such as `/gpu/v1evil` is not forwarded. Never expose the rest of
+that listener. Behind Traefik, keep `RELAY_TRUST_FORWARDED_FOR=true`.
 
 ## Configuration
 
@@ -239,7 +244,7 @@ Required settings have no silent defaults. Supplying both `KEY` and
 | `AGENT_UPSTREAM_HEADERS_TIMEOUT_SECS` | no | Engine answer deadline. Default 900. |
 | `AGENT_IDLE_TIMEOUT_SECS` | no | Body stall limit, both directions. Default 600. |
 | `AGENT_MAX_REQUEST_BYTES` | no | Largest request body accepted. Default 67108864. |
-| `AGENT_INSECURE_TRANSPORT` | no | Allow plain HTTP to a non-loopback relay. Default `false`. |
+| `AGENT_INSECURE_TRANSPORT` | no | Allow plain HTTP to a non-loopback relay, issuer or engine. Default `false`. |
 | `AGENT_EXTRA_MODELS` | no | Comma-separated ids announced in addition to the engine's `/v1/models`. |
 | `AGENT_MODEL_TAGS` | no | `model=tag[,tag][;…]`; optional override that replaces every detected tag for the named models. |
 | `AGENT_HF_METADATA` | no | `true`/`false`: consult the hub for model capabilities, author claims and public owner avatars. Default `true`. |
@@ -253,8 +258,8 @@ Required settings have no silent defaults. Supplying both `KEY` and
 `*` Exactly one of the direct and `_FILE` forms is required when the secret is
 set. Secrets are never echoed in errors or logs.
 
-Plain-text transport to a non-loopback relay is refused unless
-`AGENT_INSECURE_TRANSPORT=true` is set explicitly.
+Plain-text transport to a non-loopback host (relay, issuer or engine) is refused unless
+`AGENT_INSECURE_TRANSPORT=true` is set explicitly (`--insecure` in `deploy.sh`).
 
 ### Relay settings
 
@@ -381,7 +386,7 @@ downstream consumers (LiteLLM, dashboards, SDKs) use to classify it.
   | --- | --- | --- | --- |
   | Ollama | `GET /api/tags`, then `POST /api/show` per model | the `capabilities` list: `completion` → `text`, `tools`, `vision`, `embedding`, `audio` → `speech`, … | announced id |
   | SGLang | `GET /model_info`, or `/get_model_info` | `is_generation` → `text` or `embedding`; `has_image_understanding` → `vision`; `has_audio_understanding` → `speech` | `model_path` |
-  | llama.cpp | `GET /props` | `modalities` (`vision`, `audio`, `video`); a `chat_template` → `text`; `chat_template_caps.supports_tools` → `tools` | `model_path` |
+  | llama.cpp | `GET /props` | `modalities` (`vision`, `audio`, `video`); a `chat_template` → `text`; `chat_template_caps.supports_tools` → `tools` (the response is read in full up to a 4 MiB cap, so large chat templates do not hide the model) | `model_path` |
   | vLLM | none | nothing: the hub or the override decides | per-model `root` in `/v1/models` |
   | TEI | `GET /info` (also used when `/v1/models` is absent) | `model_type.embedding` → `embedding`; `model_type.reranker` → `rerank`; `max_input_length` → context window | `model_id` |
 
@@ -458,6 +463,9 @@ downstream consumers (LiteLLM, dashboards, SDKs) use to classify it.
   `occupied`), the host uptime, CPU load, memory use and hottest thermal zone,
   each GPU's utilisation, memory share, temperature and power draw, and the
   agent's own speed test. A figure the agent cannot read is `-1`, never `0`.
+  Engine availability follows the last polls: a single failed `/v1/models` poll keeps the
+  engine reported as available, and it becomes unavailable after three consecutive failed
+  polls (`engine.unavailable` is logged then).
   This status is not written to `model_info`: it changes every few seconds and
   would make the relay replace the deployment continuously.
   Relays also open `/_agent/events` and consume a newline-delimited JSON stream of
@@ -627,6 +635,15 @@ expands to most of the 1 MiB frame cap.
 
 `GPU_RUNTIME=fake` accepts jobs without starting a container, which is useful
 for a dry run.
+
+The node reports what it detects about its host to the relay in the private
+inventory (the same place the agent reports it to): platform, product, vendor,
+GPU model names, memory, CPU and, when the operator declares them, a local
+`GPU_HOSTNAME` and a `GPU_MACHINE_ID` (or `GPU_MACHINE_ID_FILE` pointing at
+`/etc/machine-id`). Both are owner-only; like the agent's `AGENT_HOSTNAME`,
+the hostname must be a short local name, never an IP address or a DNS name,
+and the machine id is only used to derive an owner-scoped pseudonym. Neither
+is published to LiteLLM or to anyone but the resource owner.
 
 
 ### Relay side
